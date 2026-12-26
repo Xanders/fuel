@@ -107,6 +107,25 @@ class FailingResultRules < CounterRules
 end
 
 describe "shared late-join fields" do
+  it "encodes the current private socket projection with the same data as a snapshot" do
+    room = Fuel::Room.new(PersonalFieldRules.new, "alice", "field", 2, false)
+    room.join(["bob"])
+    first = room.connect("alice")
+    current = room.connect("alice")
+    expect_raises(Fuel::Error, "stale_connection") { room.socket_frame("alice", first, JSON.parse("{}")) }
+    frame = JSON.parse(room.socket_frame("alice", current, JSON.parse("{}")))
+    frame["account_id"].should eq("alice")
+    frame["generation"].should eq(current)
+    frame["wire_version"].should eq(1)
+    frame["data"]["state"]["me"].should eq("alice")
+    expected = room.snapshot("alice", current)
+    expected.as_h.delete("server_time")
+    frame["data"].as_h.delete("server_time")
+    frame["data"].should eq(expected)
+    frame["data"]["state"].as_h.clear
+    room.snapshot("bob")["state"]["me"].should eq("bob")
+  end
+
   it "records a published discrete input before evaluating game results" do
     room = Fuel::Room.new(FailingResultRules.new, "alice", "field", 2, false, late_join: false)
     generation = room.connect("alice")

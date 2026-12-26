@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 — WebSocket snapshot delivery
+
+The session writer reuses the current private projection during frame encoding. Every send still checks credentials, progress and connection generation. A normal peer close received during a delayed account check can now be acknowledged by the single writer. No new protocol version, client upgrade or migration is required from 0.4.2.
+
 ## 0.4.2 — persistent guilds
 
 Account actions and server effects can now update progress and shared guild state in one PostgreSQL transaction. A player belongs to at most one guild of one to six members. [Guild operations](docs/API.md#persistent-guilds) use the existing action and receipt protocol. Run the additive schema upgrade before starting the new binary.

@@ -340,3 +340,50 @@ describe Fuel::SocketServer do
     end
   end
 end
+
+class ClosingWriterPeer < SocketTestPeer
+  getter entered = Channel(Nil).new(1)
+  getter resume = Channel(Nil).new(1)
+
+  def send_snapshot(socket : Fuel::SocketConnection) : Nil
+    entered.send(nil)
+    resume.receive
+    socket.check_open
+    super
+  end
+end
+
+class NormalCloseIO < IO
+  getter output = IO::Memory.new
+
+  def initialize(@peer : ClosingWriterPeer)
+    @incoming = IO::Memory.new
+    sender = HTTP::WebSocket::Protocol.new(@incoming, masked: true, sync_close: false)
+    sender.send(Bytes[3, 232], HTTP::WebSocket::Protocol::Opcode::CLOSE)
+    @incoming.rewind
+  end
+
+  def read(slice : Bytes) : Int32
+    @peer.entered.receive if @incoming.pos == 0
+    n = @incoming.read(slice)
+    @peer.resume.send(nil) if @incoming.pos == @incoming.size
+    n
+  end
+
+  def write(slice : Bytes) : Nil
+    @output.write(slice)
+  end
+end
+
+describe Fuel::SocketConnection do
+  it "answers a normal close even while a snapshot is waiting to write" do
+    server = Fuel::SocketServer.new([] of String)
+    peer = ClosingWriterPeer.new
+    io = NormalCloseIO.new(peer)
+    permit = server.budget.reserve
+    socket = Fuel::SocketConnection.new(io, permit, server, 20.milliseconds, 1.second, 16384)
+    socket.run(peer)
+    io.output.to_slice.should eq(Bytes[0x88, 2, 3, 232])
+    server.budget.active.should eq(0)
+  end
+end

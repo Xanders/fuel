@@ -55,8 +55,7 @@ module Fuel
       @store.with_accounts(@credential, [] of String, @account_rules) do |_, actor, profiles, preferences|
         room.preference(actor, preferences[actor])
         socket.check_open
-        state = room.snapshot(actor, @generation, profiles[actor])
-        socket.write({wire_version: 1, account_id: actor, generation: @generation, data: state}.to_json)
+        socket.write(room.socket_frame(actor, @generation.not_nil!, profiles[actor]))
       end
       room.persist_result(@store, @credential, @analytics)
     rescue error : Error

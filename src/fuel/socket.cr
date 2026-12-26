@@ -258,6 +258,14 @@ module Fuel
       nil
     end
 
+    # A close may arrive while the writer waits for the account guard. Skip
+    # that application frame so this same writer can acknowledge the close.
+    private def deliver(&)
+      yield
+    rescue error : Error
+      raise error unless @closing && error.code == "closed"
+    end
+
     def run(peer : SocketPeer)
       done = Channel(Nil).new(1)
       spawn do
@@ -281,12 +289,12 @@ module Fuel
                 elsif packet[0] == 10
                   @protocol.pong(packet[1])
                 else
-                  peer.send_message(self, packet[1])
+                  deliver { peer.send_message(self, packet[1]) }
                 end
               end
             end
             if @output_ready && !@closing && Time.instant >= next_snapshot
-              peer.send_snapshot(self)
+              deliver { peer.send_snapshot(self) }
               next_snapshot = Time.instant + @interval
             end
             next if @output_ready && !@queue.empty?

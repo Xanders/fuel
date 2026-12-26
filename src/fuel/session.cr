@@ -305,6 +305,13 @@ module Fuel
       end
     end
 
+    def socket_frame(actor : String, generation : String, progress : JSON::Any) : String
+      @mutex.synchronize do
+        authorize(actor, progress, generation: generation)
+        {wire_version: 1, account_id: actor, generation: generation, data: view_fields(actor)}.to_json
+      end
+    end
+
     def check(actor : String, generation : String?, progress : JSON::Any) : Nil
       @mutex.synchronize do
         authorize(actor, progress, generation: generation)
@@ -517,14 +524,25 @@ module Fuel
       @activity[actor] = Time.instant if refresh_activity
     end
 
+    # Only the JSON produced by Rules#project(...).to_json enters this cache.
+    private record EncodedProjection, raw : String do
+      def to_json(builder : JSON::Builder)
+        builder.raw(raw)
+      end
+    end
+
     private def view(actor : String) : JSON::Any
+      Fuel.json(view_fields(actor))
+    end
+
+    private def view_fields(actor : String)
       visible = @visible[actor] ||= @rules.project(@state.clone, actor).to_json
       log = @receipt_log[actor]? || [] of JSON::Any
       cursor = @receipt_sequences[actor]? || 0_i64
-      Fuel.json({session_id: @id, mode: @mode, code: @code, epoch: @epoch, revision: @view_revisions[actor].to_s, server_time: Time.utc.to_rfc3339,
-                 state: JSON.parse(visible), ready: @ready.size == @members.size,
-                 last_input: (@sequences[actor]? || -1_i64).to_s, saving_backlog: @backlog, effect_error: @effect_error,
-                 receipt_cursor: cursor.to_s, receipt_base: (log.first?.try(&.["sequence"].as_s) || (cursor + 1).to_s), receipts: log})
+      {session_id: @id, mode: @mode, code: @code, epoch: @epoch, revision: @view_revisions[actor].to_s, server_time: Time.utc.to_rfc3339,
+       state: EncodedProjection.new(visible), ready: @ready.size == @members.size,
+       last_input: (@sequences[actor]? || -1_i64).to_s, saving_backlog: @backlog, effect_error: @effect_error,
+       receipt_cursor: cursor.to_s, receipt_base: (log.first?.try(&.["sequence"].as_s) || (cursor + 1).to_s), receipts: log}
     end
 
     private def effect_fingerprint(effect : Effect) : String
