@@ -86,7 +86,7 @@ Inside `AccountRules.apply`, use `tx.guild` for the authenticated owner of a pub
 | `size` / `member?(account)` | Count current members or check a server account ID against this guild while holding its lock. |
 | `state` / `save(value)` | Read a detached JSON value or replace it. The limit is 65,536 encoded bytes. |
 
-One account belongs to at most one guild in a namespace. A guild has one to six members, including offline members. Allow at most one membership transition per operation. Errors include `already_in_guild`, `guild_missing`, `guild_full`, `membership_changed` and `too_large`. Raise on policy failure to roll back the whole operation. Joining by ID is suitable for an open group. For restricted admission, validate the invitation and policy inside the same operation before returning success. Treat the ID as a locator.
+One account belongs to at most one guild in a namespace. A guild has one to six members, including offline members. Allow at most one membership transition per operation. Errors include `already_in_guild`, `guild_missing`, `guild_full`, `membership_changed` and `too_large`. For a public action, raise on policy failure to roll back the whole operation. Joining by ID is suitable for an open group. For restricted admission, validate the invitation and policy inside the same operation before returning success. Treat the ID as a locator.
 
 For example, this branch of `apply` turns one personal coin into a shared charge.
 
@@ -103,6 +103,8 @@ Fuel.json({contributed: 1})
 ```
 
 Another member can consume one charge while the contributor is offline. Read the state for update, verify the expected version and availability, decrement the charge, and apply the personal benefit in the same callback. Check a stored author with `tx.guild.member?(author)` when eligibility depends on current membership. Derive authorship from the original server actor. A returning member counts as present again. Keep sensitive data out of shared JSON and receipts. Member removal does not rewrite domain JSON or previous replies.
+
+For delayed server effects, freeze the intended guild ID and version in the server payload at the time of intent. Compare the expected guild to `tx.guild.id?` before accessing shared data, then check the version and membership under the guild lock. Return a terminal domain reply such as `Fuel.json({status: "obsolete"})` without spending anything when the intent is stale. Raising for a permanent mismatch keeps the effect at the head of the retry queue. An effect runs as its server actor and the actor may have joined another group since play.
 
 Use a fresh operation ID per intent and retry the identical request after a lost response. A committed retry returns its original receipt even after leaving. A failed action rolls back and reserves no ID. A fresh read action needs a new ID. Read and write through the transaction only during the callback. Long-running work and external calls would hold the account and guild locks. See the [PostgreSQL examples](../spec/guild_spec.cr) for full rules and competing operations.
 

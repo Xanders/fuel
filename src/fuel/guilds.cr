@@ -2,6 +2,15 @@ module Fuel
   # The owner account is already locked. Take at most one guild lock after
   # the account locks and count members in a fresh statement after waiting.
   class GuildTransaction
+    # A borrowed connection and its membership guard have one lifetime.
+    def dup
+      self
+    end
+
+    def inspect(io : IO) : Nil
+      io << "Fuel::GuildTransaction([redacted])"
+    end
+
     def self.open(connection : DB::Connection, namespace : String, actor : String, &)
       guild = new(connection, namespace, actor)
       begin

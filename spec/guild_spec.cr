@@ -13,6 +13,9 @@ class GuildRules < Fuel::AccountRules
     group = tx.guild
     wallet = tx.get(actor)
     case action
+    when "scheduled"
+      return Fuel.json({status: "obsolete"}) unless group.id? == payload["expected"].as_s
+      group.save(Fuel.json({marks: group.state["marks"].as_i + 1}))
     when "create"
       group.create(Fuel.json({marks: 0}))
     when "join"
@@ -54,9 +57,39 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
     it "does not let stored rule context use a released connection" do
       saved = nil.as(Fuel::GuildTransaction?)
       store.db.transaction do |tx|
-        Fuel::GuildTransaction.open(tx.connection, ns, Fuel.id) { |g| saved = g }
+        Fuel::GuildTransaction.open(tx.connection, ns, Fuel.id) { |g| saved = g.dup }
       end
       expect_raises(Fuel::Error, "transaction_closed") { saved.not_nil!.id? }
+    end
+
+    it "shares the membership transition guard across copies and redacts diagnostics" do
+      p = guest.call
+      actor = store.bootstrap(p, Fuel.id)
+      store.db.transaction do |tx|
+        conn = tx.connection
+        conn.query_one("SELECT id FROM fuel_accounts WHERE ns=$1 AND id=$2 FOR UPDATE", ns, actor, as: String)
+        Fuel::GuildTransaction.open(conn, ns, actor) do |g|
+          copy = g.dup
+          g.create(empty)
+          expect_raises(Fuel::Error, "membership_changed") { copy.leave }
+          domain = Fuel::AccountTransaction.new({} of String => JSON::Any, g)
+          domain.inspect.includes?("DB::").should be_false
+          g.pretty_inspect.includes?("Connection").should be_false
+        end
+      end
+    end
+
+    it "settles a delayed action once without applying it to a replacement guild" do
+      player = guest.call
+      owner = store.bootstrap(player, Fuel.id)
+      old = store.execute(player, Fuel.id, "create", empty, rules)["reply"]["guild_id"]
+      effect = Fuel::Effect.new(Fuel.id, owner, "scheduled", Fuel.json({expected: old}), Time.utc.to_unix)
+      store.execute(player, Fuel.id, "leave", empty, rules)
+      store.execute(player, Fuel.id, "create", empty, rules)
+      receipt = store.apply_effect(effect, rules)
+      receipt["reply"]["status"].should eq("obsolete")
+      store.apply_effect(effect, rules).should eq(receipt)
+      store.execute(player, Fuel.id, "inspect", empty, rules)["reply"]["marks"].should eq(0)
     end
 
     it "commits personal and shared changes once across restarts, failures and competing consumers" do
