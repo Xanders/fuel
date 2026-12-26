@@ -20,7 +20,7 @@ Fuel is an MIT-licensed Crystal game backend framework. A game supplies pure acc
 dependencies:
   fuel:
     github: Xanders/fuel
-    version: 0.4.1
+    version: 0.4.2
 ```
 
 Use an exact reviewed release tag or commit when updating a dependency.
@@ -39,6 +39,7 @@ Implement `Fuel::Rules` for RAM gameplay and `Fuel::AccountRules` for permanent 
 - Serial session commands, per-viewer revisions, epoch fencing, exact-ID receipts, realtime input sequences, bounded fixed-step catch-up.
 - JSON HTTP, long polling and bounded WebSocket transport.
 - Best-score leaderboards and outcome ratings; games own display names and scoring rules.
+- [Persistent guilds](docs/API.md#persistent-guilds) with one to six members, server-side membership checks and atomic account plus guild actions.
 - Instance-global, session, guild-policy and private chat; bounded RAM and optional PostgreSQL history per kind, mutes, reports and configurable literal-word censor/glyph variants.
 - Consumer-provided localized dictionary name generation.
 - Optional Questmetry delivery with bounded RAM-only buffers and single-attempt background delivery. Stored opt-out stops new admission; accepted tail may finish. No analytics service is contacted unless configured.

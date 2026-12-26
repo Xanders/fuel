@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 — persistent guilds
+
+Account actions and server effects can now update progress and shared guild state in one PostgreSQL transaction. A player belongs to at most one guild of one to six members. [Guild operations](docs/API.md#persistent-guilds) use the existing action and receipt protocol. Run the additive schema upgrade before starting the new binary.
+
 ## 0.4.1 — shared fields and room tick control
 
 Configured shared modes can admit up to 50 simultaneous members. Shared rooms with late joining recycle departed seats past 1,024 distinct accounts. Viewer revisions and reliable cursors can jump on admission. Treat them as opaque decimal strings. A saved command from a departed seat cannot run again with its old revision.

@@ -7,7 +7,7 @@ Current implementation and future work are separate. See README for delivered pr
 - Hard PostgreSQL player-to-backend stickiness with routing and admission for multiple instances. One player plays on one assigned instance; all participants of a session must be on that instance. No interaction with players on other instances.
 - Explicit player movement and draining for scale-down. Without it, reducing the instance count cannot preserve affected players' sessions.
 - Automatic rebalancing after scale-up. Adding instances alone does not move players or unload older instances.
-- Guild lifecycle, roles and membership (the current chat module accepts an external guild-access callback).
+- Guild roles, invitations, moderation and discovery. See [persistent guilds](API.md#persistent-guilds) for membership and shared state.
 - Achievements and idempotent grants.
 - App Store server-verified purchases, restore and revocations.
 - Google Play server-verified purchases, restore and revocations.

@@ -57,6 +57,7 @@ module Fuel
     end
 
     private def purge_account(c : DB::Connection, account : String)
+      GuildTransaction.open(c, @namespace, account) { |guild| guild.leave if guild.id? }
       # Keep retired public binding IDs so a stale saved secret cannot bootstrap
       # an unexpected replacement account after the deletion outcome expires.
       c.exec("INSERT INTO fuel_retired_bindings(ns,id) SELECT ns,id FROM fuel_bindings WHERE ns=$1 AND account=$2 ON CONFLICT DO NOTHING", @namespace, account)

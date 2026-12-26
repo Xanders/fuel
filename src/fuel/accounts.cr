@@ -1,3 +1,5 @@
+require "./guilds"
+
 module Fuel
   # Game hooks are pure: the framework owns authentication, locks and commit.
   abstract class AccountRules
@@ -45,7 +47,11 @@ module Fuel
       @events.map { |account, name, session, properties, time| {account, name, session, JSON.parse(properties.to_json), time} }
     end
 
-    def initialize(@states : Hash(String, JSON::Any))
+    def initialize(@states : Hash(String, JSON::Any), @guild : GuildTransaction? = nil)
+    end
+
+    def guild : GuildTransaction
+      @guild || raise Error.new("not_configured")
     end
 
     def get?(account : String) : JSON::Any?
@@ -261,8 +267,10 @@ module Fuel
             states[account] = account_state(c, account, rules, now)
           end
         end
-        domain = AccountTransaction.new(states)
-        reply = rules.apply(domain, owner, action, JSON.parse(payload.to_json), now)
+        domain, reply = GuildTransaction.open(c, @namespace, owner) do |guild|
+          tx = AccountTransaction.new(states, guild)
+          {tx, rules.apply(tx, owner, action, JSON.parse(payload.to_json), now)}
+        end
         Fuel.check(reply.to_json.bytesize <= 65536, "too_large")
         states.each { |account, state| persist_state(c, account, state) }
         cursor = c.query_one("INSERT INTO fuel_operations(ns,account,id,fingerprint,reply) VALUES($1,$2,$3,$4,'{}'::jsonb) RETURNING cursor", @namespace, owner, id, fingerprint, as: Int64)

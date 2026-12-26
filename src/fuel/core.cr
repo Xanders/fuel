@@ -5,7 +5,7 @@ require "uri"
 require "set"
 
 module Fuel
-  VERSION = "0.4.1"
+  VERSION = "0.4.2"
 
   class Error < Exception
     getter code : String
