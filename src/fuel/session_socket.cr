@@ -33,7 +33,7 @@ module Fuel
         Fuel.check(@accepting.call || @sessions.active?(room), "maintenance")
         Fuel.check(data["epoch"].as_s == room.epoch, "session_lost")
         @limiter.check("input:#{actor}", 120, 1)
-        room.input(actor, @generation.not_nil!, data["sequence"].as_s.to_i64, data["action"], progress: profiles[actor])
+        room.socket_input(actor, @generation.not_nil!, data["sequence"].as_s.to_i64, data["action"], progress: profiles[actor])
       end
     rescue error : Error
       raise error unless error.code.in?("session_ended", "stale_connection")

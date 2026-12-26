@@ -74,7 +74,60 @@ class MovementRules < Fuel::RealtimeRules
   end
 end
 
+class SavingMovementRules < MovementRules
+  def effects(state : JSON::Any, now : Int64) : Array(Fuel::Effect)
+    return [] of Fuel::Effect if state["value"] == 0
+    [Fuel::Effect.new("point", "alice", "grant", JSON.parse("{}"), now)]
+  end
+end
+
+class FinalMovementRules < MovementRules
+  def finished?(state : JSON::Any) : Bool
+    state["value"] == 1
+  end
+end
+
 describe "shared late-join fields" do
+  it "acknowledges queued controls on the sender snapshot even while paused" do
+    rules = MovementRules.new
+    room = Fuel::Room.new(rules, "alice", "field", 2, false)
+    room.join(["bob"])
+    generation = room.connect("alice")
+    rules.paused = true
+    before = room.snapshot("alice")["revision"]
+    other = room.snapshot("bob")["revision"]
+    room.socket_input("alice", generation, 0_i64, Fuel.json({type: "move"}))
+    room.tick(50.milliseconds)
+    after = room.snapshot("alice", generation)
+    after["revision"].should_not eq(before)
+    after["last_input"].should eq("0")
+    room.snapshot("bob")["revision"].should eq(other)
+  end
+
+  it "rejects movement while saving is quarantined without advancing the sequence" do
+    rules = SavingMovementRules.new
+    room = Fuel::Room.new(rules, "alice", "field", 1, false)
+    generation = room.connect("alice")
+    room.input("alice", generation, 0_i64, Fuel.json({type: "pick"}))
+    room.retry_effect(room.begin_effect.not_nil!, "conflict")
+    expect_raises(Fuel::Error, "saving_backlog") do
+      room.input("alice", generation, 1_i64, Fuel.json({type: "move"}))
+    end
+    room.snapshot("alice")["last_input"].should eq("0")
+    room.tick(50.milliseconds)
+    rules.batches.all?(&.empty?).should be_true
+  end
+
+  it "discards movement when a discrete action finishes the simulation without results" do
+    rules = FinalMovementRules.new
+    room = Fuel::Room.new(rules, "alice", "field", 1, false)
+    generation = room.connect("alice")
+    room.input("alice", generation, 0_i64, Fuel.json({type: "move"}))
+    room.input("alice", generation, 1_i64, Fuel.json({type: "finish"}))
+    room.tick(50.milliseconds)
+    rules.batches.first.should be_empty
+  end
+
   it "keeps only the latest accepted control across a pause and consumes it once" do
     rules = MovementRules.new
     room = Fuel::Room.new(rules, "alice", "field", 1, false)

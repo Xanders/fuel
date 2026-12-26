@@ -140,7 +140,6 @@ module Fuel
     getter created_at = Time.instant
     @members : Array(String)
     @state : JSON::Any
-    @revision = 0_i64
     @visible = {} of String => String
     @view_revisions = {} of String => Int64
     @receipts = {} of Tuple(String, String) => Tuple(String, JSON::Any)
@@ -327,7 +326,6 @@ module Fuel
         events = SessionEvents.new(Time.utc.to_unix)
         publish_candidate(@rules.apply(@state.clone, actor, action, SessionPresence.new(@members, @connections), events), initiator: actor, facts: events.facts)
         @started = true
-        @revision += 1
         freeze_results
         result = view(actor)
         @receipts[receipt_key] = {fingerprint, result}
@@ -347,25 +345,32 @@ module Fuel
 
     def input(actor : String, generation : String, sequence : Int64, action : JSON::Any, progress : JSON::Any? = nil) : JSON::Any
       @mutex.synchronize do
-        authorize(actor, progress, generation: generation)
-        Fuel.check(!@backlog, "saving_backlog")
-        Fuel.check(sequence >= 0 && sequence > @sequences[actor], "stale_input")
-        Fuel.check(!@results.has_key?(actor), "session_ended")
-        Fuel.check(!@rules.finished?(@state.clone), "session_ended")
-        if (rules = @rules.as?(RealtimeRules)) && rules.latest_input?(actor, action.clone)
-          @latest_inputs[actor] = action.clone
-          @sequences[actor] = sequence
-          @started = true
-          return view(actor)
-        end
-        events = SessionEvents.new(Time.utc.to_unix)
-        publish_candidate(@rules.apply(@state.clone, actor, action, SessionPresence.new(@members, @connections), events), initiator: actor, facts: events.facts)
-        @started = true
-        @sequences[actor] = sequence
-        @revision += 1
-        freeze_results
+        accept_input(actor, generation, sequence, action, progress)
         view(actor)
       end
+    end
+
+    # The socket writer delivers snapshots separately at its own cadence.
+    def socket_input(actor : String, generation : String, sequence : Int64, action : JSON::Any, progress : JSON::Any? = nil) : Nil
+      @mutex.synchronize { accept_input(actor, generation, sequence, action, progress) }
+    end
+
+    private def accept_input(actor, generation, sequence, action, progress)
+      authorize(actor, progress, generation: generation)
+      Fuel.check(!@backlog && @effect_error.nil?, "saving_backlog")
+      Fuel.check(sequence >= 0 && sequence > @sequences[actor], "stale_input")
+      Fuel.check(!@results.has_key?(actor), "session_ended")
+      Fuel.check(!@rules.finished?(@state.clone), "session_ended")
+      if (rules = @rules.as?(RealtimeRules)) && rules.latest_input?(actor, action.clone)
+        @latest_inputs[actor] = action.clone
+        @view_revisions[actor] += 1
+      else
+        events = SessionEvents.new(Time.utc.to_unix)
+        publish_candidate(@rules.apply(@state.clone, actor, action, SessionPresence.new(@members, @connections), events), initiator: actor, facts: events.facts)
+        freeze_results
+      end
+      @started = true
+      @sequences[actor] = sequence
     end
 
     def tick(dt : Time::Span)
@@ -375,13 +380,13 @@ module Fuel
         return unless @rules.tick?(@state.clone, presence)
         events = SessionEvents.new(Time.utc.to_unix)
         candidate = if rules = @rules.as?(RealtimeRules)
+                      @latest_inputs.clear if !@latest_inputs.empty? && rules.finished?(@state.clone)
                       rules.tick_with_inputs(@state.clone, dt, presence, @latest_inputs.clone, events)
                     else
                       @rules.tick(@state.clone, dt, presence, events)
                     end
         publish_candidate(candidate, facts: events.facts)
         @latest_inputs.clear
-        @revision += 1
         freeze_results
       end
     rescue error : Error
