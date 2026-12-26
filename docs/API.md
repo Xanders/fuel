@@ -91,6 +91,43 @@ A durable operation contains `operation_id,cursor,source,session_id,epoch,action
 
 The optional server-side `Rules.apply(state, actor, action, presence, events)` and `Rules.tick(state, dt, presence, events)` overloads receive a `SessionPresence` snapshot. It provides copied `members` and `connected` lists, `connected?(actor)`, and the opaque socket `generation(actor)` or nil. Existing rules overloads still work. Presence reflects server socket bindings at the time of the action or tick. HTTP-only members have no socket generation.
 
+## Shared fields
+
+Configure the capacity on the server. Shared modes accept 1–50 seats. Other rooms and matchmaking retain their 32-seat ceiling. A shared field with late joining can serve more than 1,024 distinct accounts over its lifetime. Full fields return `full`. Repeated creation by a current member returns the same field.
+
+```crystal
+policy = Fuel::ModePolicy.new(50, shared: true, late_join: true, start_immediately: true)
+sessions = Fuel::Sessions.new(rules, modes: {"arena" => policy}, ttl: nil)
+```
+
+Use this optional pure predicate in your rules to advance only while a living player has a connected socket. Adapt the state lookup to your game.
+
+```crystal
+def tick?(state : JSON::Any, presence : Fuel::SessionPresence) : Bool
+  presence.connected.any? { |actor| state["players"][actor]["alive"].as_bool }
+end
+```
+
+The default is true. The predicate runs under the room lock with copied state and presence. False skips simulation, effect discovery, projections, revision changes and result evaluation for this step. Each field decides independently. Admission, socket delivery, durable work and cleanup continue. The next eligible step uses the normal fixed interval. Disconnected members retain their seats until leave or expiry. When the last member leaves, the room ends and a later shared create starts a new field.
+
+On a full departure, shared late-join rooms discard the actor's transient input state, private receipt log and command reply cache. Rejoining clients must read the new snapshot and use its revision and receipt cursor, which may start above zero. Use durable operation history for gaps. Reconnecting within the same membership retains the viewer revision and receipt cursor. Each socket starts its own input sequence. Domain rules own removal of player-specific objects in `Rules.leave`. Use unique operation IDs across the whole epoch.
+
+For replaceable controls such as steering, inherit `Fuel::RealtimeRules` and implement both hooks below. Ordinary `Rules` keep immediate input processing.
+
+```crystal
+def latest_input?(actor : String, action : JSON::Any) : Bool
+  action["type"]?.try(&.as_s?) == "move"
+end
+
+def tick_with_inputs(state : JSON::Any, dt : Time::Span, presence : Fuel::SessionPresence,
+                     latest : Hash(String, JSON::Any), events : Fuel::SessionEvents) : JSON::Any
+  latest.each { |actor, action| steer_if_valid(state, actor, action, presence) }
+  simulate(state, dt, presence, events)
+end
+```
+
+Only sequenced socket inputs use this hook. Fuel acknowledges admission in `last_input` and keeps one pending value per actor for the current connection. A newer accepted value replaces it. Disconnect, replacement, departure and final results discard it. A paused step retains it. A successful step consumes the batch once, including when the next step has no inputs. Discrete actions such as picking an item or replaying still run immediately through `apply` and can precede a queued move. Validate input shape and bounds before accepting a move. At simulation time ignore invalid or obsolete values, including those from an earlier life. Raising on a queued value can block subsequent steps because a failed publication retains the batch.
+
 `Rules.retain_idle_member?(state, actor, presence) : Bool` defaults to false. Idle cleanup calls this pure, nonblocking predicate with cloned state for an expired offline member while another socket remains connected. Returning true keeps the seat without updating activity. The next pass reevaluates the decision. A fully offline room follows normal cleanup. This hook cannot override explicit leave, deletion, room age limits or capacity.
 
 Custom trusted identity services can configure a transactional `login_authorizer`

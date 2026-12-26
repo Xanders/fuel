@@ -25,7 +25,9 @@ All active gameplay is RAM-only for every mode. No snapshot, command journal or 
 
 A session has a random process-local ID and epoch. An unknown old session returns `session_lost`. A connection generation fences replaced sockets. Input sequence acknowledges transient inputs; it is not a persistent reward receipt.
 
-Commands are scoped to actor + room epoch + ID. The same ID/revision/payload returns the original reply while retained (256 receipts per room). A changed payload conflicts. After receipt eviction, the old expected viewer revision rejects the old action, including after leave/rejoin: a room retains a monotonic actor high-water mark for up to 1,024 distinct admissions. Do not change the ID or revision to retry an uncertain intent.
+Commands are scoped to actor + room epoch + ID. The same ID/revision/payload returns the original reply while retained (256 receipts per room). A changed payload conflicts. After eviction, the old expected viewer revision rejects the old action, including after leave/rejoin. Ordinary rooms retain per-actor high-water marks for up to 1,024 distinct admissions. Shared late-join rooms evict a departing actor's replies and counters on leave. One room-wide lower bound starts later admissions above retired revisions and receipt cursors. This bounds viewer bookkeeping by occupied seats. Do not change the ID or revision to retry an uncertain intent.
+
+Fuel builds each private projection on its own deep copy before committing a candidate. The serialized projections determine visible changes and supply subsequent snapshots. A snapshot still checks membership, authorization and any supplied socket generation. Keep projections deterministic from state and actor. Put changing values in authoritative state.
 
 Game code receives cloned JSON so failed rule validation cannot partially mutate stored state. All mutation of one room is serialized. Independent rooms do not share a gameplay lock. Game rules and projections must be fast, nonblocking and free of external side effects.
 

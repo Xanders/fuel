@@ -71,6 +71,10 @@ module Fuel
       false
     end
 
+    def tick?(state : JSON::Any, presence : SessionPresence) : Bool
+      true
+    end
+
     def tick(state : JSON::Any, dt : Time::Span) : JSON::Any
       state
     end
@@ -96,6 +100,11 @@ module Fuel
     end
   end
 
+  abstract class RealtimeRules < Rules
+    abstract def latest_input?(actor : String, action : JSON::Any) : Bool
+    abstract def tick_with_inputs(state : JSON::Any, dt : Time::Span, presence : SessionPresence, latest : Hash(String, JSON::Any), events : SessionEvents) : JSON::Any
+  end
+
   module Invite
     ALPHABET = "ACDEFHJKMNPRTUVWXY34679"
 
@@ -118,6 +127,10 @@ module Fuel
   end
 
   class Room
+    def self.valid_capacity?(capacity : Int32, shared : Bool)
+      capacity >= 1 && capacity <= (shared ? 50 : 32)
+    end
+
     getter id = Fuel.id
     getter epoch = Fuel.id
     getter code = Invite.code
@@ -130,9 +143,11 @@ module Fuel
     @revision = 0_i64
     @visible = {} of String => String
     @view_revisions = {} of String => Int64
-    @receipts = {} of String => Tuple(String, JSON::Any)
+    @receipts = {} of Tuple(String, String) => Tuple(String, JSON::Any)
+    @admission_floor = 0_i64
     @connections = {} of String => String
     @sequences = {} of String => Int64
+    @latest_inputs = {} of String => JSON::Any
     @ready = Set(String).new
     @results = {} of String => GameResult
     @result_revisions = {} of String => Int64
@@ -152,9 +167,9 @@ module Fuel
     @activity = {} of String => Time::Instant
     @mutex = Mutex.new
 
-    def initialize(@rules : Rules, owner : String, @mode : String, @capacity : Int32, @public : Bool, @receipt_limit = 256, @late_join = true, @effect_limit = 1024, @event_limit = 64, progress : JSON::Any = JSON.parse("{}"), start_immediately : Bool = false, preferences = {} of String => Int64)
+    def initialize(@rules : Rules, owner : String, @mode : String, @capacity : Int32, @public : Bool, @receipt_limit = 256, @late_join = true, @effect_limit = 1024, @event_limit = 64, progress : JSON::Any = JSON.parse("{}"), start_immediately : Bool = false, preferences = {} of String => Int64, @shared : Bool = false)
       Fuel.key(mode)
-      Fuel.check((1..32).includes?(capacity) && receipt_limit > 0 && effect_limit > 0 && event_limit > 0, "invalid_capacity")
+      Fuel.check(Room.valid_capacity?(capacity, @shared) && receipt_limit > 0 && effect_limit > 0 && event_limit > 0, "invalid_capacity")
       @members = [owner]
       @analytics_revisions = preferences.select { |actor, _| actor == owner }
       @state = @rules.initial(SessionContext.new(@id, @epoch, @mode, owner, progress))
@@ -186,9 +201,7 @@ module Fuel
         candidate = JSON.parse(@state.to_json)
         events = SessionEvents.new(Time.utc.to_unix)
         additions.each { |actor| candidate = @rules.join(candidate, actor, profiles[actor]? || JSON.parse("{}"), events) }
-        additions.each { |actor| @rules.project(JSON.parse(candidate.to_json), actor) }
-        publish_candidate(candidate, preferences: preferences.select { |actor, _| additions.includes?(actor) }, facts: events.facts)
-        changed(force: !additions.empty?)
+        publish_candidate(candidate, additions: additions, preferences: preferences.select { |actor, _| additions.includes?(actor) }, facts: events.facts)
         @members.concat(additions)
         additions.each { |actor| remember(actor) }
       end
@@ -211,21 +224,31 @@ module Fuel
         @pending.reject! { |effect| effect.actor == actor }
         @state = candidate
       else
-        publish_candidate(candidate, excluding: actor, facts: events.facts)
+        publish_candidate(candidate, excluding: actor, force: true, facts: events.facts)
       end
       @members.delete(actor)
       @activity.delete(actor)
       @connections.delete(actor)
       @sequences.delete(actor)
+      @latest_inputs.delete(actor)
       @ready.delete(actor)
       @visible.delete(actor)
       @receipt_log.delete(actor)
+      if @shared && @late_join
+        # Viewer revisions advance at least once per receipt. Reserve a new
+        # range for both counters without publishing a former viewer's exact count.
+        previous = @view_revisions.delete(actor).not_nil!
+        stride = 1_000_000_i64
+        @admission_floor = Math.max(@admission_floor, (previous // stride + 1) * stride)
+        @receipt_sequences.delete(actor)
+        @receipts.reject! { |key, _| key[0] == actor }
+      end
       @analytics_revisions.delete(actor)
       @results.delete(actor)
       @result_revisions.delete(actor)
       @settled.delete(actor)
       @ended = true if @members.empty?
-      changed(force: true)
+      changed(project_views(candidate), force: true) if force
     end
 
     def disconnect(actor : String, generation : String)
@@ -233,6 +256,7 @@ module Fuel
         if @connections[actor]? == generation
           @connections.delete(actor)
           @sequences.delete(actor)
+          @latest_inputs.delete(actor)
           @activity[actor] = Time.instant
         end
       end
@@ -274,16 +298,14 @@ module Fuel
 
     def snapshot(actor : String, generation : String? = nil, progress : JSON::Any? = nil, refresh_activity : Bool = true) : JSON::Any
       @mutex.synchronize do
-        authorize(actor, progress, refresh_activity)
-        Fuel.check(generation.nil? || @connections[actor]? == generation, "stale_connection")
+        authorize(actor, progress, refresh_activity, generation)
         view(actor)
       end
     end
 
     def check(actor : String, generation : String?, progress : JSON::Any) : Nil
       @mutex.synchronize do
-        authorize(actor, progress)
-        Fuel.check(generation.nil? || @connections[actor]? == generation, "stale_connection")
+        authorize(actor, progress, generation: generation)
       end
     end
 
@@ -293,7 +315,7 @@ module Fuel
         authorize(actor, progress)
         Fuel.check(epoch == @epoch, "session_lost")
         fingerprint = Digest::SHA256.hexdigest({revision, action}.to_json)
-        receipt_key = {actor, command_id}.to_json
+        receipt_key = {actor, command_id}
         if receipt = @receipts[receipt_key]?
           Fuel.check(receipt[0] == fingerprint, "conflict")
           return JSON.parse(receipt[1].to_json)
@@ -303,10 +325,9 @@ module Fuel
         Fuel.check(!@results.has_key?(actor), "session_ended")
         Fuel.check(!@rules.finished?(JSON.parse(@state.to_json)), "session_ended")
         events = SessionEvents.new(Time.utc.to_unix)
-        publish_candidate(@rules.apply(JSON.parse(@state.to_json), actor, action, SessionPresence.new(@members, @connections), events), facts: events.facts)
+        publish_candidate(@rules.apply(@state.clone, actor, action, SessionPresence.new(@members, @connections), events), initiator: actor, facts: events.facts)
         @started = true
         @revision += 1
-        changed(actor)
         freeze_results
         result = view(actor)
         @receipts[receipt_key] = {fingerprint, result}
@@ -318,6 +339,7 @@ module Fuel
     def connect(actor : String, progress : JSON::Any? = nil) : String
       @mutex.synchronize do
         authorize(actor, progress)
+        @latest_inputs.delete(actor)
         @sequences[actor] = -1_i64
         @connections[actor] = Fuel.id
       end
@@ -325,18 +347,22 @@ module Fuel
 
     def input(actor : String, generation : String, sequence : Int64, action : JSON::Any, progress : JSON::Any? = nil) : JSON::Any
       @mutex.synchronize do
-        authorize(actor, progress)
-        Fuel.check(@connections[actor]? == generation, "stale_connection")
+        authorize(actor, progress, generation: generation)
         Fuel.check(!@backlog, "saving_backlog")
         Fuel.check(sequence >= 0 && sequence > @sequences[actor], "stale_input")
         Fuel.check(!@results.has_key?(actor), "session_ended")
-        Fuel.check(!@rules.finished?(JSON.parse(@state.to_json)), "session_ended")
+        Fuel.check(!@rules.finished?(@state.clone), "session_ended")
+        if (rules = @rules.as?(RealtimeRules)) && rules.latest_input?(actor, action.clone)
+          @latest_inputs[actor] = action.clone
+          @sequences[actor] = sequence
+          @started = true
+          return view(actor)
+        end
         events = SessionEvents.new(Time.utc.to_unix)
-        publish_candidate(@rules.apply(JSON.parse(@state.to_json), actor, action, SessionPresence.new(@members, @connections), events), facts: events.facts)
+        publish_candidate(@rules.apply(@state.clone, actor, action, SessionPresence.new(@members, @connections), events), initiator: actor, facts: events.facts)
         @started = true
         @sequences[actor] = sequence
         @revision += 1
-        changed(actor)
         freeze_results
         view(actor)
       end
@@ -345,10 +371,17 @@ module Fuel
     def tick(dt : Time::Span)
       @mutex.synchronize do
         return if @ended || !@started || @backlog
+        presence = SessionPresence.new(@members, @connections)
+        return unless @rules.tick?(@state.clone, presence)
         events = SessionEvents.new(Time.utc.to_unix)
-        publish_candidate(@rules.tick(JSON.parse(@state.to_json), dt, SessionPresence.new(@members, @connections), events), facts: events.facts)
+        candidate = if rules = @rules.as?(RealtimeRules)
+                      rules.tick_with_inputs(@state.clone, dt, presence, @latest_inputs.clone, events)
+                    else
+                      @rules.tick(@state.clone, dt, presence, events)
+                    end
+        publish_candidate(candidate, facts: events.facts)
+        @latest_inputs.clear
         @revision += 1
-        changed
         freeze_results
       end
     rescue error : Error
@@ -402,7 +435,6 @@ module Fuel
           end
           @view_revisions[actor] += 1
         end
-        changed
         # Saving pressure is visible to everyone; receipts only to their recipients.
         @view_revisions.each_key { |actor| @view_revisions[actor] += 1 } if backlog_before != @backlog
       end
@@ -440,7 +472,7 @@ module Fuel
       store.record_result(credential, @id, result.board, result.score, result.name, result.progress, result.outcome) do |_, _|
         newly_committed = true
       end
-      @mutex.synchronize { @settled.add(actor) }
+      @mutex.synchronize { @settled.add(actor) if @results[actor]? == result }
       if newly_committed && revision
         analytics.try(&.emit(actor, store.digest("analytics-result-id", {@id, actor}.to_json), "session_finished", @id, JSON.parse("{}"), revision: revision))
       end
@@ -453,7 +485,8 @@ module Fuel
     private def freeze_results
       @members.each do |actor|
         next if @results.has_key?(actor)
-        if result = @rules.result(JSON.parse(@state.to_json), actor)
+        if result = @rules.result(@state.clone, actor)
+          @latest_inputs.delete(actor)
           @results[actor] = result
           if revision = @analytics_revisions[actor]?
             @result_revisions[actor] = revision
@@ -462,10 +495,11 @@ module Fuel
       end
     end
 
-    private def authorize(actor : String, progress : JSON::Any? = nil, refresh_activity : Bool = true)
+    private def authorize(actor : String, progress : JSON::Any? = nil, refresh_activity : Bool = true, generation : String? = nil)
       Fuel.check(!@ended, "session_ended")
       Fuel.check(@members.includes?(actor), "forbidden")
-      @rules.authorize(JSON.parse(@state.to_json), actor, progress || JSON.parse("{}"))
+      Fuel.check(generation.nil? || @connections[actor]? == generation, "stale_connection")
+      @rules.authorize(@state.clone, actor, progress || JSON.parse("{}"))
       @activity[actor] = Time.instant if refresh_activity
     end
 
@@ -473,7 +507,7 @@ module Fuel
       log = @receipt_log[actor]? || [] of JSON::Any
       cursor = @receipt_sequences[actor]? || 0_i64
       Fuel.json({session_id: @id, mode: @mode, code: @code, epoch: @epoch, revision: @view_revisions[actor].to_s, server_time: Time.utc.to_rfc3339,
-                 state: @rules.project(JSON.parse(@state.to_json), actor), ready: @ready.size == @members.size,
+                 state: JSON.parse(@visible[actor]), ready: @ready.size == @members.size,
                  last_input: (@sequences[actor]? || -1_i64).to_s, saving_backlog: @backlog, effect_error: @effect_error,
                  receipt_cursor: cursor.to_s, receipt_base: (log.first?.try(&.["sequence"].as_s) || (cursor + 1).to_s), receipts: log})
     end
@@ -482,7 +516,7 @@ module Fuel
       Digest::SHA256.hexdigest({effect.actor, effect.action, Fuel.canonical(effect.payload)}.to_json)
     end
 
-    private def publish_candidate(candidate : JSON::Any, remove : String? = nil, excluding : String? = nil, preferences = {} of String => Int64, facts = [] of SessionEvent)
+    private def publish_candidate(candidate : JSON::Any, remove : String? = nil, excluding : String? = nil, preferences = {} of String => Int64, facts = [] of SessionEvent, additions = [] of String, initiator : String? = nil, force = false)
       Fuel.check(@effect_error.nil?, "saving_backlog")
       retained = @pending.reject { |effect| effect.id == remove }
       seen = Set(String).new
@@ -505,7 +539,7 @@ module Fuel
         end
         raise Error.new("saving_backlog")
       end
-      @members.each { |actor| @rules.project(JSON.parse(candidate.to_json), actor) unless actor == excluding }
+      views = project_views(candidate, additions, excluding)
       @state = candidate
       @pending = retained
       @analytics_revisions.merge!(preferences)
@@ -517,20 +551,31 @@ module Fuel
           fact.occurred_at, @analytics_revisions[fact.actor]?)
       end
       @backlog = false
+      changed(views, initiator, force || !additions.empty?)
     end
 
     private def remember(actor : String)
       @activity[actor] = Time.instant
-      @view_revisions[actor] = @view_revisions.has_key?(actor) ? @view_revisions[actor] + 1 : 0_i64
-      @visible[actor] = @rules.project(JSON.parse(@state.to_json), actor).to_json
+      @view_revisions[actor] = @view_revisions.has_key?(actor) ? @view_revisions[actor] + 1 : @admission_floor
+      @receipt_sequences[actor] = @admission_floor if @admission_floor > 0
     end
 
-    private def changed(initiator : String? = nil, force = false)
-      @members.each do |actor|
-        visible = @rules.project(JSON.parse(@state.to_json), actor).to_json
-        @view_revisions[actor] += 1 if force || actor == initiator || @visible[actor]? != visible
-        @visible[actor] = visible
+    private def project_views(state, additions = [] of String, excluding : String? = nil)
+      views = {} of String => String
+      (@members + additions).each do |actor|
+        next if actor == excluding
+        views[actor] = @rules.project(state.clone, actor).to_json
       end
+      views
+    end
+
+    private def changed(views, initiator : String? = nil, force = false)
+      @members.each do |actor|
+        next unless visible = views[actor]?
+        next unless @view_revisions.has_key?(actor)
+        @view_revisions[actor] += 1 if force || actor == initiator || @visible[actor]? != visible
+      end
+      @visible = views
     end
   end
 
@@ -552,7 +597,7 @@ module Fuel
       Fuel.check(@idle_timeout > Time::Span.zero, "invalid_limit")
       @modes.each do |mode, policy|
         Fuel.key(mode)
-        Fuel.check((1..32).includes?(policy.capacity), "invalid_capacity")
+        Fuel.check(Room.valid_capacity?(policy.capacity, policy.shared), "invalid_capacity")
       end
     end
 
@@ -797,7 +842,7 @@ module Fuel
       check_exclusive(actor, mode)
       check_admission(actor)
       8.times do
-        room = Room.new(@rules, actor, mode, capacity, public, late_join: late_join, progress: progress, start_immediately: policy.try(&.start_immediately) || false, preferences: preferences)
+        room = Room.new(@rules, actor, mode, capacity, public, late_join: late_join, progress: progress, start_immediately: policy.try(&.start_immediately) || false, preferences: preferences, shared: policy.try(&.shared) || false)
         next if @rooms.values.any? { |r| r.code == room.code }
         @rooms[room.id] = room
         return room

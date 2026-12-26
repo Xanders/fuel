@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 — shared fields and room tick control
+
+Configured shared modes can admit up to 50 simultaneous members. Shared rooms with late joining recycle departed seats past 1,024 distinct accounts. Viewer revisions and reliable cursors can jump on admission. Treat them as opaque decimal strings. A saved command from a departed seat cannot run again with its old revision.
+
+Use `Rules.tick?` to pause a field while admission and background services continue. Opt into `RealtimeRules` to sample the latest movement per connected actor once per tick while discrete actions run immediately. Fuel computes each private projection once per published candidate and serves snapshots from the corresponding serialized view. See [shared sessions](docs/API.md#shared-fields). Health now includes process uptime in seconds.
+
 ## 0.4.0 — basic and confirmed device transfer
 
 Set `Store.new(..., pair_mode: Fuel::PairMode::Basic)` to redeem a six-character code in one action. The new binding and a shared completion notice commit together. Confirmed transfers still require the issuing device to approve the exact phrase-matched request. Both modes check the current issuing binding before completion. The default remains confirmed. Existing pending rows without a recorded issuer must be reissued. Use SDK 0.4.0 for basic transfer. See the [upgrade and rollback steps](docs/MIGRATION.md#device-transfer-at-040).

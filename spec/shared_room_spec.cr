@@ -1,0 +1,239 @@
+require "./presence_spec"
+require "./effects_spec"
+
+class Fuel::Room
+  def turnover_counts_for_spec
+    @mutex.synchronize { {@view_revisions.size, @receipt_sequences.size, @receipts.size} }
+  end
+end
+
+class FieldRules < CounterRules
+  getter ticks = 0
+  getter projections = 0
+
+  def tick?(state : JSON::Any, presence : Fuel::SessionPresence) : Bool
+    presence.connected.any? { |actor| actor != "spectator" }
+  end
+
+  def tick(state : JSON::Any, dt : Time::Span) : JSON::Any
+    @ticks += 1
+    state
+  end
+
+  def project(state : JSON::Any, actor : String) : JSON::Any
+    @projections += 1
+    state
+  end
+end
+
+class PersonalFieldRules < CounterRules
+  def initial : JSON::Any
+    Fuel.json({field: {value: 0}})
+  end
+
+  def project(state : JSON::Any, actor : String) : JSON::Any
+    raise "projection leaked" if state["field"]["me"]?
+    state["field"].as_h["me"] = JSON::Any.new(actor)
+    state["field"]
+  end
+
+  def result(state : JSON::Any, actor : String) : Fuel::GameResult?
+    raise "result leaked" if state["field"]["me"]?
+    state["field"].as_h["me"] = JSON::Any.new(actor)
+    nil
+  end
+end
+
+class MovementRules < Fuel::RealtimeRules
+  getter batches = [] of Hash(String, JSON::Any)
+  property paused = false
+
+  def tick?(state : JSON::Any, presence : Fuel::SessionPresence) : Bool
+    !@paused
+  end
+
+  def initial : JSON::Any
+    Fuel.json({value: 0})
+  end
+
+  def project(state : JSON::Any, actor : String) : JSON::Any
+    state
+  end
+
+  def apply(state : JSON::Any, actor : String, action : JSON::Any) : JSON::Any
+    Fuel.json({value: state["value"].as_i + 1})
+  end
+
+  def latest_input?(actor : String, action : JSON::Any) : Bool
+    action["type"] == "move"
+  end
+
+  def tick_with_inputs(state : JSON::Any, dt : Time::Span, presence : Fuel::SessionPresence, latest : Hash(String, JSON::Any), events : Fuel::SessionEvents) : JSON::Any
+    @batches << latest
+    state
+  end
+end
+
+describe "shared late-join fields" do
+  it "keeps only the latest accepted control across a pause and consumes it once" do
+    rules = MovementRules.new
+    room = Fuel::Room.new(rules, "alice", "field", 1, false)
+    generation = room.connect("alice")
+    rules.paused = true
+    accepted = room.input("alice", generation, 0_i64, Fuel.json({type: "move", x: 1}))
+    accepted["last_input"].should eq("0")
+    room.tick(50.milliseconds)
+    rules.batches.should be_empty
+    room.input("alice", generation, 1_i64, Fuel.json({type: "move", x: 2}))
+    rules.paused = false
+    2.times { room.tick(50.milliseconds) }
+    rules.batches.first["alice"]["x"].as_i.should eq(2)
+    rules.batches.last.should be_empty
+  end
+
+  it "coalesces movement per generation, keeps discrete actions and forgets departed input" do
+    rules = MovementRules.new
+    room = Fuel::Room.new(rules, "alice", "field", 2, false)
+    room.join(["bob"])
+    first = room.connect("alice")
+    other = room.connect("bob")
+    room.input("alice", first, 0_i64, Fuel.json({type: "move", x: 1}))
+    last = Fuel.json({type: "move", x: 2})
+    room.input("alice", first, 1_i64, last)
+    last.as_h.clear
+    room.input("bob", other, 0_i64, Fuel.json({type: "move", x: 3}))
+    room.input("alice", first, 2_i64, Fuel.json({type: "pick"}))
+    room.input("alice", first, 3_i64, Fuel.json({type: "replay"}))
+    expect_raises(Fuel::Error, "stale_input") { room.input("alice", first, 3_i64, Fuel.json({type: "move"})) }
+    room.snapshot("alice")["state"]["value"].as_i.should eq(2)
+    room.tick(50.milliseconds)
+    rules.batches.first["alice"]["x"].as_i.should eq(2)
+    rules.batches.first["bob"]["x"].as_i.should eq(3)
+    room.input("alice", first, 4_i64, Fuel.json({type: "move"}))
+    current = room.connect("alice")
+    room.input("bob", other, 1_i64, Fuel.json({type: "move"}))
+    room.disconnect("bob", other)
+    room.tick(50.milliseconds)
+    rules.batches.last.should be_empty
+    room.input("alice", current, 0_i64, Fuel.json({type: "move"}))
+    room.leave("alice")
+    room.join(["alice"])
+    room.tick(50.milliseconds)
+    rules.batches.last.should be_empty
+  end
+
+  it "isolates nested private fields between viewers, results and the next step" do
+    room = Fuel::Room.new(PersonalFieldRules.new, "alice", "field", 2, false, start_immediately: true)
+    room.join(["bob"])
+    2.times do
+      room.tick(50.milliseconds)
+      room.snapshot("bob")["state"]["me"].as_s.should eq("bob")
+      room.snapshot("alice")["state"]["me"].as_s.should eq("alice")
+    end
+  end
+
+  it "projects each member once per committed step and isolates returned snapshots" do
+    rules = FieldRules.new
+    room = Fuel::Room.new(rules, "alice", "field", 2, false, start_immediately: true)
+    room.join(["bob"])
+    room.connect("alice")
+    before = rules.projections
+    room.tick(50.milliseconds)
+    rules.projections.should eq(before + 2)
+    room.snapshot("alice")["state"].as_h.clear
+    room.snapshot("alice")["state"]["value"].as_i.should eq(0)
+  end
+
+  it "admits exactly 50 players to one field and reuses a released seat" do
+    modes = {"field" => Fuel::ModePolicy.new(50, shared: true, start_immediately: true)}
+    sessions = Fuel::Sessions.new(CounterRules.new, modes: modes)
+    room = sessions.create("owner", "field")
+    49.times { |i| sessions.create("p#{i}", "field").id.should eq(room.id) }
+    expect_raises(Fuel::Error, "full") { sessions.create("extra", "field") }
+    room.leave("owner")
+    sessions.create("extra", "field").members.size.should eq(50)
+    expect_raises(Fuel::Error, "invalid_capacity") do
+      Fuel::Sessions.new(CounterRules.new, modes: {"field" => Fuel::ModePolicy.new(51, shared: true)})
+    end
+    expect_raises(Fuel::Error, "invalid_capacity") { Fuel::Sessions.new(CounterRules.new).create("a", "x", 33) }
+  end
+
+  it "fences old commands and connections across repeated seat turnover" do
+    sessions = Fuel::Sessions.new(CounterRules.new, modes: {"field" => Fuel::ModePolicy.new(2, shared: true)})
+    room = sessions.create("anchor", "field")
+    room.join(["visitor"])
+    old = room.connect("visitor")
+    revision = room.snapshot("visitor")["revision"].as_s.to_i64
+    action = Fuel.json({amount: 1})
+    room.command("visitor", room.epoch, "move", revision, action)
+    room.leave("visitor")
+    1050.times do |i|
+      actor = "visitor#{i}"
+      sessions.create(actor, "field").id.should eq(room.id)
+      room.leave(actor)
+    end
+    room.turnover_counts_for_spec.should eq({1, 0, 0})
+    room.join(["visitor"])
+    current = room.connect("visitor")
+    room.disconnect("visitor", old)
+    expect_raises(Fuel::Error, "stale_connection") { room.input("visitor", old, 1_i64, action) }
+    expect_raises(Fuel::Error, "revision_conflict") { room.command("visitor", room.epoch, "move", revision, action) }
+    view = room.snapshot("visitor", current)
+    view["revision"].as_s.to_i64.should be > revision
+    view["state"]["value"].as_i.should eq(1)
+  end
+
+  it "advances past departed receipt cursors without carrying private payloads" do
+    actor = Fuel.id
+    sessions = Fuel::Sessions.new(EffectRules.new, modes: {"field" => Fuel::ModePolicy.new(2, shared: true)})
+    room = sessions.create("anchor", "field")
+    room.join([actor])
+    2.times do |i|
+      before = room.snapshot(actor)
+      before["receipts"].as_a.should be_empty
+      before["receipt_cursor"].as_s.to_i64.should be >= i
+      room.command(actor, room.epoch, "cmd#{i}", before["revision"].as_s.to_i64, Fuel.json({id: "grant#{i}"}))
+      expect_raises(Fuel::Error, "pending_result") { room.leave(actor) }
+      room.finish_effect(room.begin_effect.not_nil!, {actor => Fuel.json({status: "applied"})})
+      after = room.snapshot(actor)
+      after["receipt_cursor"].as_s.to_i64.should be > before["receipt_cursor"].as_s.to_i64
+      after["receipt_base"].should eq(after["receipt_cursor"])
+      room.leave(actor)
+      room.turnover_counts_for_spec.should eq({1, 0, 0})
+      room.join([actor])
+    end
+  end
+
+  it "keeps the default offline tick for existing games" do
+    rules = PresenceRules.new
+    room = Fuel::Room.new(rules, "alice", "duel", 2, false, start_immediately: true)
+    room.tick(50.milliseconds)
+    rules.observations.size.should eq(1)
+    rules.observations.first.connected.should be_empty
+  end
+
+  it "pauses only the field without a live player and resumes on connection" do
+    rules = FieldRules.new
+    policy = Fuel::ModePolicy.new(50, shared: true, start_immediately: true)
+    sessions = Fuel::Sessions.new(rules, modes: {"east" => policy, "west" => policy}, ttl: nil)
+    east = sessions.create("spectator", "east")
+    west = sessions.create("alice", "west")
+    before = rules.projections
+    sessions.tick(50.milliseconds)
+    rules.projections.should eq(before)
+    east.connect("spectator")
+    west.connect("alice")
+    sessions.tick(50.milliseconds)
+    rules.ticks.should eq(1)
+    sessions.create("bob", "east").id.should eq(east.id)
+    connection = east.connect("bob")
+    sessions.tick(50.milliseconds)
+    rules.ticks.should eq(3)
+    east.disconnect("bob", connection)
+    sessions.tick(50.milliseconds)
+    rules.ticks.should eq(4)
+    east.connect("bob")
+    sessions.tick(50.milliseconds)
+    rules.ticks.should eq(6)
+  end
+end
