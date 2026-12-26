@@ -100,6 +100,32 @@ class FinalMovementRules < MovementRules
 end
 
 describe "shared late-join fields" do
+  it "publishes a private input reset on disconnect and socket replacement while paused" do
+    rules = MovementRules.new
+    rules.paused = true
+    room = Fuel::Room.new(rules, "alice", "field", 2, false)
+    room.join(["bob"])
+    first = room.connect("alice")
+    spectator = room.snapshot("bob")["revision"]
+    room.socket_input("alice", first, 7_i64, Fuel.json({type: "move"}))
+    accepted = room.snapshot("alice")["revision"]
+    room.disconnect("alice", first)
+    offline = room.snapshot("alice")
+    offline["last_input"].should eq("-1")
+    offline["revision"].should_not eq(accepted)
+    second = room.connect("alice")
+    room.socket_input("alice", second, 1_i64, Fuel.json({type: "move"}))
+    previous = room.snapshot("alice")["revision"]
+    current = room.connect("alice")
+    replaced = room.snapshot("alice", current)
+    replaced["last_input"].should eq("-1")
+    replaced["revision"].should_not eq(previous)
+    room.socket_input("alice", current, 0_i64, Fuel.json({type: "move"}))
+    room.disconnect("alice", second)
+    room.snapshot("alice", current)["last_input"].should eq("0")
+    room.snapshot("bob")["revision"].should eq(spectator)
+  end
+
   it "never serves an old projection when another viewer fails after forced departure" do
     room = Fuel::Room.new(DepartingFieldRules.new, "alice", "field", 3, false)
     room.join(["bob", "carol"])

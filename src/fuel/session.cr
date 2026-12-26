@@ -258,8 +258,7 @@ module Fuel
       @mutex.synchronize do
         if @connections[actor]? == generation
           @connections.delete(actor)
-          @sequences.delete(actor)
-          @latest_inputs.delete(actor)
+          reset_input(actor)
           @activity[actor] = Time.instant
         end
       end
@@ -341,10 +340,15 @@ module Fuel
     def connect(actor : String, progress : JSON::Any? = nil) : String
       @mutex.synchronize do
         authorize(actor, progress)
-        @latest_inputs.delete(actor)
+        reset_input(actor)
         @sequences[actor] = -1_i64
         @connections[actor] = Fuel.id
       end
+    end
+
+    private def reset_input(actor)
+      @latest_inputs.delete(actor)
+      @view_revisions[actor] += 1 if (@sequences.delete(actor) || -1_i64) >= 0
     end
 
     def input(actor : String, generation : String, sequence : Int64, action : JSON::Any, progress : JSON::Any? = nil) : JSON::Any
