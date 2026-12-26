@@ -44,6 +44,18 @@ class PersonalFieldRules < CounterRules
   end
 end
 
+class DepartingFieldRules < LobbyRules
+  def leave(state : JSON::Any, actor : String) : JSON::Any
+    state["members"].as_a.reject! { |member| member == actor }
+    state
+  end
+
+  def project(state : JSON::Any, actor : String) : JSON::Any
+    raise "invalid viewer" if actor == "bob" && !state["members"].as_a.includes?("alice")
+    state
+  end
+end
+
 class MovementRules < Fuel::RealtimeRules
   getter batches = [] of Hash(String, JSON::Any)
   property paused = false
@@ -88,6 +100,20 @@ class FinalMovementRules < MovementRules
 end
 
 describe "shared late-join fields" do
+  it "never serves an old projection when another viewer fails after forced departure" do
+    room = Fuel::Room.new(DepartingFieldRules.new, "alice", "field", 3, false)
+    room.join(["bob", "carol"])
+    before = room.snapshot("carol")
+    before["state"]["members"].as_a.should contain("alice")
+    room.leave("alice", force: true)
+    expect_raises(Exception, "invalid viewer") { room.snapshot("bob") }
+    room.member?("alice").should be_false
+    room.leave("alice", force: true)
+    current = room.snapshot("carol")
+    current["state"]["members"].as_a.should_not contain("alice")
+    current["revision"].should_not eq(before["revision"])
+  end
+
   it "acknowledges queued controls on the sender snapshot even while paused" do
     rules = MovementRules.new
     room = Fuel::Room.new(rules, "alice", "field", 2, false)

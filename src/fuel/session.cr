@@ -247,7 +247,11 @@ module Fuel
       @result_revisions.delete(actor)
       @settled.delete(actor)
       @ended = true if @members.empty?
-      changed(project_views(candidate), force: true) if force
+      if force
+        # Account removal must take effect even if one remaining projection fails.
+        @visible.clear
+        @members.each { |viewer| @view_revisions[viewer] += 1 }
+      end
     end
 
     def disconnect(actor : String, generation : String)
@@ -509,10 +513,11 @@ module Fuel
     end
 
     private def view(actor : String) : JSON::Any
+      visible = @visible[actor] ||= @rules.project(@state.clone, actor).to_json
       log = @receipt_log[actor]? || [] of JSON::Any
       cursor = @receipt_sequences[actor]? || 0_i64
       Fuel.json({session_id: @id, mode: @mode, code: @code, epoch: @epoch, revision: @view_revisions[actor].to_s, server_time: Time.utc.to_rfc3339,
-                 state: JSON.parse(@visible[actor]), ready: @ready.size == @members.size,
+                 state: JSON.parse(visible), ready: @ready.size == @members.size,
                  last_input: (@sequences[actor]? || -1_i64).to_s, saving_backlog: @backlog, effect_error: @effect_error,
                  receipt_cursor: cursor.to_s, receipt_base: (log.first?.try(&.["sequence"].as_s) || (cursor + 1).to_s), receipts: log})
     end
