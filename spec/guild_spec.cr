@@ -12,7 +12,7 @@ class GuildRules < Fuel::AccountRules
   def apply(tx : Fuel::AccountTransaction, actor : String, action : String, payload : JSON::Any, now : Int64) : JSON::Any
     group = tx.guild
     wallet = tx.get(actor)
-    if action.in?("build", "use", "fail")
+    if action.in?("build", "use", "fail", "leave")
       Fuel.check(group.id == payload["id"]?, "guild_changed")
     end
     case action
@@ -92,7 +92,7 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       owner = store.bootstrap(player, Fuel.id)
       old = store.execute(player, Fuel.id, "create", empty, rules)["reply"]["guild_id"]
       effect = Fuel::Effect.new(Fuel.id, owner, "scheduled", Fuel.json({expected: old}), Time.utc.to_unix)
-      store.execute(player, Fuel.id, "leave", empty, rules)
+      store.execute(player, Fuel.id, "leave", Fuel.json({id: old}), rules)
       store.execute(player, Fuel.id, "create", empty, rules)
       receipt = store.apply_effect(effect, rules)
       receipt["reply"]["status"].should eq("obsolete")
@@ -142,8 +142,10 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       prior = store.execute(player, Fuel.id, "create", empty, rules)["reply"]["guild_id"]
       intent = Fuel.json({id: prior})
       receipt = store.execute(player, "committed", "build", intent, rules)
-      store.execute(player, Fuel.id, "leave", empty, rules)
-      store.execute(player, Fuel.id, "create", empty, rules)
+      store.execute(player, Fuel.id, "leave", intent, rules)
+      replacement = store.execute(player, Fuel.id, "create", empty, rules)["reply"]["guild_id"]
+      expect_raises(Fuel::Error, "guild_changed") { store.execute(player, "late_exit", "leave", intent, rules) }
+      store.execute(player, Fuel.id, "inspect", empty, rules)["reply"]["guild_id"].should eq(replacement)
       store.execute(player, "committed", "build", intent, rules).should eq(receipt)
       expect_raises(Fuel::Error, "guild_changed") { store.execute(player, "delayed", "build", intent, rules) }
       now = store.execute(player, Fuel.id, "inspect", empty, rules)["reply"]
@@ -159,13 +161,13 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       payload = Fuel.json({id: invite})
       store.execute(b, Fuel.id, "join", payload, rules)
       store.execute(b, Fuel.id, "eligible", who, rules)["reply"]["eligible"].should be_true
-      store.execute(a, Fuel.id, "leave", empty, rules)
+      store.execute(a, Fuel.id, "leave", payload, rules)
       store.execute(b, Fuel.id, "eligible", who, rules)["reply"]["eligible"].should be_false
       store.execute(a, Fuel.id, "join", payload, rules)
       store.delete_account(a, true, Random::Secure.hex(32), account)
       store.execute(b, Fuel.id, "eligible", who, rules)["reply"]["eligible"].should be_false
       store.execute(b, Fuel.id, "inspect", empty, rules)["reply"]["members"].should eq(1)
-      store.execute(b, Fuel.id, "leave", empty, rules)
+      store.execute(b, Fuel.id, "leave", payload, rules)
       expect_raises(Fuel::Error, "guild_missing") { store.execute(guest.call, Fuel.id, "join", payload, rules) }
     end
 
@@ -194,7 +196,7 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       expect_raises(Fuel::Error, "already_in_guild") { store.execute(members.first, Fuel.id, "create", empty, rules) }
       members[1..].each do |p|
         begin
-          store.execute(p, Fuel.id, "leave", empty, rules)
+          store.execute(p, Fuel.id, "leave", payload, rules)
         rescue error : Fuel::Error
           error.code.should eq("not_in_guild")
         end
