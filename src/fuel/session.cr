@@ -369,16 +369,17 @@ module Fuel
       Fuel.check(sequence >= 0 && sequence > @sequences[actor], "stale_input")
       Fuel.check(!@results.has_key?(actor), "session_ended")
       Fuel.check(!@rules.finished?(@state.clone), "session_ended")
-      if (rules = @rules.as?(RealtimeRules)) && rules.latest_input?(actor, action.clone)
+      deferred = @rules.as?(RealtimeRules).try(&.latest_input?(actor, action.clone))
+      if deferred
         @latest_inputs[actor] = action.clone
         @view_revisions[actor] += 1
       else
         events = SessionEvents.new(Time.utc.to_unix)
         publish_candidate(@rules.apply(@state.clone, actor, action, SessionPresence.new(@members, @connections), events), initiator: actor, facts: events.facts)
-        freeze_results
       end
       @started = true
       @sequences[actor] = sequence
+      freeze_results unless deferred
     end
 
     def tick(dt : Time::Span)

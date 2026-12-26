@@ -99,7 +99,25 @@ class FinalMovementRules < MovementRules
   end
 end
 
+class FailingResultRules < CounterRules
+  def result(state : JSON::Any, actor : String) : Fuel::GameResult?
+    raise Fuel::Error.new("session_ended") if state["value"].as_i == 1
+    nil
+  end
+end
+
 describe "shared late-join fields" do
+  it "records a published discrete input before evaluating game results" do
+    room = Fuel::Room.new(FailingResultRules.new, "alice", "field", 2, false, late_join: false)
+    generation = room.connect("alice")
+    action = Fuel.json({amount: 1})
+    expect_raises(Fuel::Error, "session_ended") { room.socket_input("alice", generation, 7_i64, action) }
+    room.snapshot("alice")["last_input"].should eq("7")
+    expect_raises(Fuel::Error, "stale_input") { room.socket_input("alice", generation, 7_i64, action) }
+    expect_raises(Fuel::Error, "not_joinable") { room.join(["bob"]) }
+    room.snapshot("alice")["state"]["value"].as_i.should eq(1)
+  end
+
   it "publishes a private input reset on disconnect and socket replacement while paused" do
     rules = MovementRules.new
     rules.paused = true
