@@ -86,11 +86,12 @@ Inside `AccountRules.apply`, use `tx.guild` for the authenticated owner of a pub
 | `size` / `member?(account)` | Count current members or check a server account ID against this guild while holding its lock. |
 | `state` / `save(value)` | Read a detached JSON value or replace it. The limit is 65,536 encoded bytes. |
 
-One account belongs to at most one guild in a namespace. A guild has one to six members, including offline members. Allow at most one membership transition per operation. Errors include `already_in_guild`, `guild_missing`, `guild_full`, `membership_changed` and `too_large`. For a public action, raise on policy failure to roll back the whole operation. Joining by ID is suitable for an open group. For restricted admission, validate the invitation and policy inside the same operation before returning success. Treat the ID as a locator.
+One account belongs to at most one guild in a namespace. A guild has one to six members, including offline members. Attempt only one membership change per operation. Even a full guild retains its row lock until the operation ends, so retry a different target with a new operation. Errors include `already_in_guild`, `guild_missing`, `guild_full`, `membership_changed` and `too_large`. For a public action, raise on policy failure to roll back the whole operation. Joining by ID is suitable for an open group. For restricted admission, validate the invitation and policy inside the same operation before returning success. Treat the ID as a locator.
 
-For example, this branch of `apply` turns one personal coin into a shared charge.
+Freeze the intended guild ID in every guild-specific client request, including leaving, contributions and consumption. The first delivery of a saved request may occur after another device switched groups. Check the expected ID before applying changes. A state version alone can match in a different guild. Use a game-defined version or unique object ID for a specific consumable within the guild. For example, this branch of `apply` turns one personal coin into a shared charge.
 
 ```crystal
+Fuel.check(tx.guild.id == payload["id"]?, "guild_changed")
 wallet = tx.get(actor)
 shared = tx.guild.state
 coins = wallet["coins"].as_i64

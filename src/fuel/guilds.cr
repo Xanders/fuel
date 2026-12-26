@@ -55,6 +55,7 @@ module Fuel
       require_free_seat
       Fuel.key(key)
       lock(key)
+      @changed = true
       Fuel.check(count_members(key) < 6, "guild_full")
       set_membership(key)
     end

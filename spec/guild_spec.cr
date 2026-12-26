@@ -12,6 +12,9 @@ class GuildRules < Fuel::AccountRules
   def apply(tx : Fuel::AccountTransaction, actor : String, action : String, payload : JSON::Any, now : Int64) : JSON::Any
     group = tx.guild
     wallet = tx.get(actor)
+    if action.in?("build", "use", "fail")
+      Fuel.check(group.id == payload["id"]?, "guild_changed")
+    end
     case action
     when "scheduled"
       return Fuel.json({status: "obsolete"}) unless group.id? == payload["expected"].as_s
@@ -19,7 +22,12 @@ class GuildRules < Fuel::AccountRules
     when "create"
       group.create(Fuel.json({marks: 0}))
     when "join"
-      group.join(payload["id"].as_s)
+      begin
+        group.join(payload["id"].as_s)
+      rescue error : Fuel::Error
+        raise error unless error.code == "guild_full" && payload["fallback"]?
+        group.join(payload["fallback"].as_s)
+      end
     when "eligible"
       return Fuel.json({eligible: group.member?(payload["actor"].as_s)})
     when "leave"
@@ -97,13 +105,13 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       invite = store.execute(a, Fuel.id, "create", empty, rules)["reply"]["guild_id"]
       request = Fuel.json({id: invite})
       [b, c].each { |p| store.execute(p, Fuel.id, "join", request, rules) }
-      expect_raises(Fuel::Error, "cancelled") { store.execute(a, "rejected", "fail", empty, rules) }
+      expect_raises(Fuel::Error, "cancelled") { store.execute(a, "rejected", "fail", request, rules) }
       expect_raises(Fuel::Error, "not_found") { store.operation(a, "rejected") }
-      receipt = store.execute(a, "invest", "build", empty, rules)
+      receipt = store.execute(a, "invest", "build", request, rules)
       receipt["reply"]["coins"].should eq(2)
       receipt["reply"]["marks"].should eq(1)
-      store.execute(a, "invest", "build", empty, rules).should eq(receipt)
-      expect_raises(Fuel::Error, "conflict") { store.execute(a, "invest", "build", request, rules) }
+      store.execute(a, "invest", "build", request, rules).should eq(receipt)
+      expect_raises(Fuel::Error, "conflict") { store.execute(a, "invest", "build", empty, rules) }
       reopened = Fuel::Store.new(url, ns, "d" * 32, "p" * 32)
       begin
         reopened.migrate
@@ -111,7 +119,7 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
         [b, c].each do |p|
           spawn do
             begin
-              reopened.execute(p, "take", "use", empty, rules)
+              reopened.execute(p, "take", "use", request, rules)
               done.send({p, "applied"})
             rescue error
               done.send({p, error.message.to_s})
@@ -121,12 +129,26 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
         outcomes = [done.receive, done.receive]
         outcomes.map(&.[1]).sort.should eq(["applied", "empty"])
         winner = outcomes.find { |_, result| result == "applied" }.not_nil![0]
-        reopened.execute(winner, "take", "use", empty, rules).should eq(reopened.operation(winner, "take"))
+        reopened.execute(winner, "take", "use", request, rules).should eq(reopened.operation(winner, "take"))
         reopened.account(winner, rules)["progress"]["coins"].should eq(4)
         reopened.execute(a, Fuel.id, "inspect", empty, rules)["reply"]["marks"].should eq(0)
       ensure
         reopened.close
       end
+    end
+
+    it "rejects first delivery to a replacement guild but recovers a committed reply" do
+      player = guest.call
+      prior = store.execute(player, Fuel.id, "create", empty, rules)["reply"]["guild_id"]
+      intent = Fuel.json({id: prior})
+      receipt = store.execute(player, "committed", "build", intent, rules)
+      store.execute(player, Fuel.id, "leave", empty, rules)
+      store.execute(player, Fuel.id, "create", empty, rules)
+      store.execute(player, "committed", "build", intent, rules).should eq(receipt)
+      expect_raises(Fuel::Error, "guild_changed") { store.execute(player, "delayed", "build", intent, rules) }
+      now = store.execute(player, Fuel.id, "inspect", empty, rules)["reply"]
+      now["coins"].should eq(2)
+      now["marks"].should eq(0)
     end
 
     it "checks only current members of the acting guild across leave and account removal" do
@@ -165,6 +187,9 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
         end
       end
       [outcomes.receive, outcomes.receive].sort.should eq(["guild_full", "joined"])
+      another = store.execute(guest.call, Fuel.id, "create", empty, rules)["reply"]["guild_id"]
+      fallback = Fuel.json({id: invite, fallback: another})
+      expect_raises(Fuel::Error, "membership_changed") { store.execute(guest.call, Fuel.id, "join", fallback, rules) }
       store.execute(members.first, Fuel.id, "inspect", empty, rules)["reply"]["members"].should eq(6)
       expect_raises(Fuel::Error, "already_in_guild") { store.execute(members.first, Fuel.id, "create", empty, rules) }
       members[1..].each do |p|
