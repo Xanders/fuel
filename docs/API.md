@@ -7,6 +7,8 @@ Fuel is an experimental API. Pin the server and SDK to a reviewed compatible pai
 
 Success is `{"wire_version":1,"data":...}` and error is `{"wire_version":1,"error":"code"}`. Send `X-Fuel-Version: 1`. Revisions, sequences, receipt cursors, scores and counts are decimal strings; Unix timestamps are integers. Global operation cursors may have gaps between an account's entries.
 
+The session events GET uses only its dedicated bearer token. Other authenticated requests follow the device contract below.
+
 Native credentials use `Authorization: Fuel <binding-id>:<secret>` over TLS. Browser credentials use namespace-specific host-only Secure HttpOnly SameSite=Strict cookies (current, previous, candidate). Cookie mutations require an exact allowed Origin; deploy browser API same-origin. Credentials never belong in URLs. Authenticated responses include `X-Fuel-Account`; `X-Fuel-Expected-Account` rejects a changed selected account before dispatching an action. Account IDs are public pseudonyms, not authentication.
 
 | Method | Path | Contract |
@@ -46,7 +48,8 @@ Native credentials use `Authorization: Fuel <binding-id>:<secret>` over TLS. Bro
 | POST | sessions/:id/commands | `{id,epoch,revision:"0",action:{...}}`; exact command retry |
 | POST | sessions/:id/ready | Mark this member ready |
 | POST | sessions/:id/leave | Leave; pending persistent effects/results cannot be discarded |
-| GET | sessions/:id/events?epoch=...&cursor=... | One long poll per binding, up to 15 seconds; revalidates after waits. Only request admission refreshes player activity; server-side waiting does not. |
+| POST | auth/event-token | Use ordinary device authentication with `{"session_id":"…"}`. Returns `{access_token,expires_in:300}` for the authorized viewer and current admission. |
+| GET | sessions/:id/events?epoch=...&cursor=... | Requires `Authorization: Bearer <access_token>`. Waits up to 15 seconds for the viewer's revision to change. One poll per binding. |
 | GET | stream?session_id=...&account_id=... | WebSocket; optional expected public account protects browser selection races |
 | POST | chat | `{kind,target,text}`; authoritative name, membership, censor and bounds |
 | GET | chat?kind=...&target=... | Accessible retained history, excluding muted players |
@@ -197,3 +200,9 @@ Ranking pages use `{entries:[{rank:"1",name:"Quiet Fox",score:"100",is_player:fa
 The optional Handler `leaderboard_reader` is a trusted `Fuel::LeaderboardReader`: `(DB::Connection, namespace, actor, board, limit) -> JSON::Any`. Authentication, expected-account, Origin, board and limit checks precede it; the borrowed connection remains within the account's authority boundary. Return only the public page shape, at most 64 KiB, never proofs, profiles or another application's account identifiers. A combined board must define deterministic ordering and source-qualified identities in one database query/snapshot; matching strings from different namespaces or an unclaimed archive do not establish ownership. The default reader uses only the current namespace. This hook supplies no cross-instance session routing or account federation.
 
 For UI telemetry, configure Questmetry `client_events: ["screen_viewed"]` as an explicit subset of the full event schema. It defaults to empty; clients cannot submit authoritative outcome events. The shared boundary validates properties with the configured schema/validator, checks current consent revision, pseudonymizes account/session, timestamps receipt on the server and assigns `source: "client"` with server-owned context. Raw client event IDs are validated and keyed by authenticated account in a separate server-owned domain; they cannot reserve another account's or a trusted event's dedupe ID. It creates no gameplay operation or reward receipt. Responses report `queued`, `duplicate`, `disabled`, `stale` or `capacity`; queued means accepted into a bounded RAM-only buffer, not durable delivery. Each batch is attempted once and may be lost. A request first received after opt-out is not queued; already accepted tail may finish without purge, filtering or a delivery fence. Client-to-backend UI submission is best effort: no gameplay journal or automatic resubmission is created. Business-critical outcomes still use durable session/account effects, with optional telemetry offered after commit. Never accept free text, names, credentials or arbitrary properties in the event validator. See [delivery and upgrade contracts](SOCIAL.md#questmetry).
+
+## Reading room events
+
+First mint a read token with the selected account. GET without a cursor returns the current personal snapshot. Repeat with its epoch and decimal revision as cursor. A changed revision or the 15-second timeout returns the latest full snapshot. Intermediate revisions can coalesce. Only admission refreshes idle activity. Polls do not save results. A final snapshot describes game state and does not certify a database commit.
+
+A missing or invalid token yields HTTP 401 `invalid_event_token`. Expiry before delivery yields 401 `event_token_expired`, including during a wait. Obtain a replacement from the issuing endpoint and retry once with the same cursor. Stop on issuance refusal. A removed stream, lost room or mismatched epoch gives 409 `session_lost`. A second concurrent poll on the same binding gives 429 `poll_active`. Closed handlers return 503 `maintenance`. Use HTTPS and never send access tokens in URLs.

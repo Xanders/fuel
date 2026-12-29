@@ -125,6 +125,9 @@ module Fuel
         if effect = room.begin_effect
           started += 1
           spawn settle(room, effect)
+        elsif room.begin_results
+          started += 1
+          spawn settle_results(room)
         else
           @mutex.synchronize { @workers -= 1 }
         end
@@ -174,6 +177,12 @@ module Fuel
           @mutex.synchronize { @analytics_busy = false }
         end
       end
+    end
+
+    private def settle_results(room : Room)
+      room.settle_results(@store, @analytics)
+    ensure
+      @mutex.synchronize { @workers -= 1 }
     end
 
     private def settle(room : Room, effect : Effect)

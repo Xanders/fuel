@@ -44,7 +44,9 @@ Public account actions are allowlisted independently from server effects. Sorted
 
 The application must provide HTTPS/WSS, database access controls, secret handling, proxy-level connection/header limits, game-specific deletion hooks and a plain-text chat renderer. The source-address limiter uses the socket IP; behind a proxy add trusted-source admission at that proxy. Fuel does not trust arbitrary forwarded headers.
 
-Long polls revalidate after waits; sockets revalidate before inputs and snapshots. No plaintext credential is accepted from database verifier columns. Database read compromise still reveals stored game/chat/progression data; HMAC does not make that data anonymous.
+Room event access has an intentional five-minute revocation delay. Issuance checks the current binding, profile and game authorization. A signed token remains sufficient for reading that existing stream until expiry even if the binding or permission is revoked. GET checks the signature, fixed token type and algorithm, issuer, namespace audience, read scope, timestamps, room, epoch and admission locally. A new admission gets a new stream. There is no database lookup, revocation list, remote key fetch or fallback to device authentication on this route. Never log or persist these bearer tokens. They grant no access to commands or other APIs.
+
+Sockets revalidate before inputs and snapshots. No plaintext credential is accepted from database verifier columns. Database read compromise still reveals stored game/chat/progression data; HMAC does not make that data anonymous.
 
 Only Fuel-owned data is purged by the default deletion route. The consuming application must include all additional data owners and provider obligations in its deletion workflow. No payment integration is implemented in this preview.
 

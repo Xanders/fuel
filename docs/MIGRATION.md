@@ -1,5 +1,11 @@
 # Incremental adoption
 
+## HTTP polling in 0.5.0
+
+Upgrade polling clients and backend together. Gate older polling clients before switching. Old clients lack the required bearer token and old servers lack its issuer. Roll back as a pair after draining active rooms. No schema change. Proxies must forward Authorization and allow the event-token POST. WebSocket-only consumers keep the existing transport.
+
+Runtime now settles frozen GameResult records for every player independently of HTTP readers. If embedding Handler without the built-in listener, drive Runtime.pump_effects periodically and wait for pending work before shutdown. A private view may arrive before its result commits. Keep durable rewards on the operation receipt path.
+
 Existing games should migrate one shared subsystem at a time. This guide does not authorize changes to a running game or its data.
 
 The account-facade schema setup preserves pre-existing nonempty progress and progress with an earlier result receipt. Game-specific progress shape changes still require a deliberate migration; a new pure refresh hook must understand the stored shape before it is enabled.

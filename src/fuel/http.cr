@@ -4,6 +4,8 @@ require "http/web_socket"
 module Fuel
   class Handler
     include HTTP::Handler
+    @tokens : EventTokens
+    @stopping = Channel(Nil).new
     @polls = Set(String).new
     @sockets : SocketServer
     @mutex = Mutex.new
@@ -12,6 +14,7 @@ module Fuel
     property accepting : Proc(Bool) = -> { true }
 
     def close
+      @stopping.close
       @sockets.close
     end
 
@@ -26,6 +29,7 @@ module Fuel
                    @account_rules : AccountRules? = nil, @prefix : String = "/fuel/v1",
                    @leaderboard_reader : LeaderboardReader? = nil, *, socket_interval : Time::Span = 100.milliseconds)
       Fuel.check(@prefix.matches?(/\A(?:\/[a-zA-Z0-9_-]+)+\z/), "invalid_prefix")
+      @tokens = EventTokens.new(@store.namespace, @store.digest("event-signing-key", @prefix))
       @sockets = SocketServer.new(@origins, interval: socket_interval)
       names = ->(actor : String, state : JSON::Any) { @account_rules.try(&.display_name(actor, state)) || actor }
       @chat = Chat.new(censor: censor, store: @store, persist: persisted_chat, display_name: names) do |actor, kind, target|
@@ -46,9 +50,14 @@ module Fuel
       end
       Fuel.check(context.request.headers["X-Fuel-Version"]?.in?(nil, "1"), "unsupported_version")
       Fuel.check(!@store.pair_mode.disabled?, "forbidden") if path == "/fuel/v1/auth/pair" || path.starts_with?("/fuel/v1/auth/pair/")
+      if match = path.match(/\A\/fuel\/v1\/sessions\/([^\/]+)\/events\z/)
+        Fuel.check(context.request.method == "GET", "not_found")
+        poll(context, match[1])
+        return
+      end
       unless @accepting.call
         session_mutation = path.starts_with?("/fuel/v1/sessions/") && context.request.method == "POST"
-        allowed = context.request.method == "GET" || path.in?("/fuel/v1/analytics/enabled", "/fuel/v1/auth/delete/status") || session_mutation
+        allowed = context.request.method == "GET" || path == "/fuel/v1/auth/event-token" || path.in?("/fuel/v1/analytics/enabled", "/fuel/v1/auth/delete/status") || session_mutation
         Fuel.check(allowed, "maintenance")
       end
       if path == "/fuel/v1/auth/delete/status" && context.request.method == "POST"
@@ -183,7 +192,7 @@ module Fuel
       code = error.code == "rate_limit" ? "rate_limited" : error.code
       context.response.headers["Connection"] = "close" if error.code == "too_large"
       context.response.status_code = case code
-                                     when "unauthorized"                                                                                      then 401
+                                     when "unauthorized", "invalid_event_token", "event_token_expired"                                        then 401
                                      when "forbidden"                                                                                         then 403
                                      when "not_found"                                                                                         then 404
                                      when "too_large"                                                                                         then 413
@@ -219,8 +228,14 @@ module Fuel
         return @store.operation(credential, parts[1])
       elsif method == "GET" && path == "sessions/mine"
         return Fuel.json(@sessions.mine(actor))
-      elsif method == "GET" && parts.size == 3 && parts[0] == "sessions" && parts[2] == "events"
-        return poll(context, credential, parts[1])
+      elsif method == "POST" && path == "auth/event-token"
+        return @store.with_accounts(credential, [] of String, @account_rules) do |_, owner, profiles, preferences|
+          Fuel.check(owner == actor, "selection_changed")
+          room = @sessions.get(data["session_id"].as_s)
+          room.preference(owner, preferences[owner])
+          stream = room.event_stream(owner, profiles[owner])
+          @tokens.issue(owner, credential.id, room, stream)
+        end
       end
       if method == "POST" && path == "auth/pair"
         return @store.issue_pair(credential, supports_basic: data["flow"]? == "basic-v1")
@@ -344,31 +359,41 @@ module Fuel
       end
     end
 
-    private def poll(context, credential, session) : JSON::Any
+    private def poll(context, session) : Nil
+      grant = @tokens.verify(context.request.headers["Authorization"]? || "")
+      Fuel.check(grant.room == session, "invalid_event_token")
+      actor = grant.actor
+      context.response.headers["X-Fuel-Account"] = actor
+      Fuel.check(context.request.headers["X-Fuel-Expected-Account"]?.in?(nil, actor), "selection_changed")
+      @sockets.limiter.check("http:#{actor}", 1200, 60)
+      epoch = context.request.query_params["epoch"]? || ""
+      Fuel.check(epoch.empty? || epoch == grant.epoch, "session_lost")
       @mutex.synchronize do
-        Fuel.check(!@polls.includes?(credential.id), "poll_active")
+        Fuel.check(!@polls.includes?(grant.binding), "poll_active")
         Fuel.check(@polls.size < 256, "capacity")
-        @polls.add(credential.id)
+        @polls.add(grant.binding)
       end
       begin
-        revision = context.request.query_params["cursor"]? || ""
-        epoch = context.request.query_params["epoch"]? || ""
-        deadline = Time.instant + 15.seconds
-        refresh_activity = true
-        loop do
-          Fuel.check(!@sockets.closed?, "maintenance")
-          state = @store.with_accounts(credential, [] of String, @account_rules) do |_, actor, profiles, preferences|
-            room = @sessions.get(session)
-            room.preference(actor, preferences[actor])
-            room.snapshot(actor, progress: profiles[actor], refresh_activity: refresh_activity)
+        Fuel.check(!@stopping.closed?, "maintenance")
+        cursor = context.request.query_params["cursor"]?
+        result = @sessions.get(session).event_read(grant, cursor, admission: true)
+        if result.is_a?(Channel(Nil))
+          remaining = grant.expires - Time.utc
+          Fuel.check(remaining > Time::Span.zero, "event_token_expired")
+          select
+          when result.receive?
+          when @stopping.receive?
+          when timeout(Math.min(15.seconds, remaining))
           end
-          refresh_activity = false
-          Fuel.check(epoch.empty? || state["epoch"] == epoch, "session_lost")
-          return state if state["revision"].as_s != revision || Time.instant >= deadline
-          sleep 100.milliseconds
+          Fuel.check(!@stopping.closed?, "maintenance")
+          Fuel.check(Time.utc < grant.expires, "event_token_expired")
+          result = @sessions.get(session).event_read(grant, nil, admission: false)
         end
+        payload = {wire_version: 1, data: result.as(JSON::Any)}.to_json
+        Fuel.check(Time.utc < grant.expires, "event_token_expired")
+        context.response.print(payload)
       ensure
-        @mutex.synchronize { @polls.delete(credential.id) }
+        @mutex.synchronize { @polls.delete(grant.binding) }
       end
     end
 

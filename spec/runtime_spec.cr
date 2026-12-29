@@ -37,7 +37,27 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       store.progress(credential)["completed"].as_bool.should be_true
     end
 
-    it "revalidates a binding while long polling and on an already open socket" do
+    it "settles both players after the last move without any reader" do
+      store = Fuel::Store.new(url, "settle_#{Fuel.id}", "d" * 32, "p" * 32)
+      store.migrate
+      sessions = Fuel::Sessions.new(ResultRules.new)
+      runtime = Fuel::Runtime.new(store, sessions, Fuel::Handler.new(store, sessions, [] of String), ListenAccounts.new)
+      players = Array.new(2) { store.bootstrap(Fuel::Credential.new(Fuel.id, Random::Secure.hex(32)), "test") }
+      room = sessions.create(players.first, "duel")
+      sessions.join(players.last, room.id)
+      room.command(players.first, room.epoch, "finish", room.snapshot(players.first)["revision"].as_s.to_i64, Fuel.json({amount: 3}))
+      runtime.pump_effects.should eq(1)
+      deadline = Time.instant + 3.seconds
+      while room.pending_result? && Time.instant < deadline
+        runtime.pump_effects
+        sleep 5.milliseconds
+      end
+      room.pending_result?.should be_false
+      store.leaderboard("counter").size.should eq(2)
+      runtime.pump_effects.should eq(0)
+    end
+
+    it "revalidates a binding on an already open socket" do
       store = Fuel::Store.new(url, "revoke_#{Fuel.id}", "d" * 32, "p" * 32)
       store.migrate
       credential = Fuel::Credential.new(Fuel.id, Random::Secure.hex(32))
@@ -48,22 +68,15 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       address = server.bind_tcp("127.0.0.1", 0)
       spawn { server.listen }
       headers = HTTP::Headers{"Authorization" => "Fuel #{credential.id}:#{credential.secret}"}
-      client = HTTP::Client.new(address.address, address.port)
-      client.read_timeout = 3.seconds
       socket = HTTP::WebSocket.new(address.address, "/fuel/v1/stream?session_id=#{room.id}", port: address.port, headers: headers)
       begin
         socket.receive.should be_a(String)
-        response = Channel(Int32).new
-        spawn { response.send(client.get("/fuel/v1/sessions/#{room.id}/events?cursor=0&epoch=#{room.epoch}", headers).status_code) }
-        sleep 20.milliseconds
         store.revoke(credential, credential.id, confirmed_last: true)
-        response.receive.should eq(401)
         # At most one already-sent snapshot remains buffered before closure.
         5.times { break if socket.receive?.nil? }
         socket.closed?.should be_true
       ensure
         socket.close
-        client.close
         server.close
       end
     end

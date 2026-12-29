@@ -42,13 +42,11 @@ class StoppedProbeStore < Fuel::Store
 end
 
 class PollListenStore < Fuel::Store
-  getter entered = Channel(Nil).new(1)
   getter reads = 0
 
   def with_accounts(credential : Fuel::Credential, participants : Array(String), rules : Fuel::AccountRules?, &)
     super(credential, participants, rules) do |connection, actor, profiles, preferences|
       @reads += 1
-      entered.send(nil) if @reads == 1
       yield connection, actor, profiles, preferences
     end
   end
@@ -56,7 +54,7 @@ end
 
 if url = ENV["FUEL_TEST_DATABASE_URL"]?
   describe "composable runtime listener" do
-    it "cancels an unchanged long poll before its next storage revalidation during shutdown" do
+    it "wakes unchanged token polls immediately on shutdown without storage" do
       store = PollListenStore.new(url, "poll_#{Fuel.id}", "d" * 32, "p" * 32)
       store.migrate
       proof = Fuel::Credential.new(Fuel.id, Random::Secure.hex(32))
@@ -65,7 +63,8 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       room = sessions.create(actor, "fixture", capacity: 1, preferences: {actor => 0_i64})
       state = room.snapshot(actor)
       accounts = ListenAccounts.new
-      runtime = Fuel::Runtime.new(store, sessions, Fuel::Handler.new(store, sessions, [] of String, account_rules: accounts), accounts)
+      handler = Fuel::Handler.new(store, sessions, [] of String, account_rules: accounts)
+      runtime = Fuel::Runtime.new(store, sessions, handler, accounts)
       address = runtime.server.bind_tcp("127.0.0.1", 0)
       completed = Channel(String).new(1)
       response = Channel(Int32).new(1)
@@ -76,13 +75,13 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       rescue error
         completed.send(error.message.to_s)
       end
+      bearer = event_headers(address, room, proof)
       spawn do
         path = "/fuel/v1/sessions/#{room.id}/events?epoch=#{room.epoch}&cursor=#{state["revision"].as_s}"
-        response.send(client.get(path, HTTP::Headers{"Authorization" => "Fuel #{proof.id}:#{proof.secret}"}).status_code)
+        response.send(client.get(path, bearer).status_code)
       end
       begin
-        store.entered.receive
-        sleep 10.milliseconds
+        wait_for_poll(handler)
         runtime.stop
         select
         when result = completed.receive

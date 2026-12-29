@@ -1,3 +1,5 @@
+require "./event_tokens"
+
 module Fuel
   record GameResult, board : String, score : Int64, name : String, progress : JSON::Any, outcome : String? = nil
   record SessionContext, id : String, epoch : String, mode : String, actor : String, progress : JSON::Any
@@ -225,6 +227,8 @@ module Fuel
       else
         publish_candidate(candidate, excluding: actor, force: true, facts: events.facts)
       end
+      @streams.delete(actor)
+      @changes.delete(actor).try(&.close)
       @members.delete(actor)
       @activity.delete(actor)
       @connections.delete(actor)
@@ -250,7 +254,7 @@ module Fuel
       if force
         # Account removal must take effect even if one remaining projection fails.
         @visible.clear
-        @members.each { |viewer| @view_revisions[viewer] += 1 }
+        @members.each { |viewer| advance(viewer) }
       end
     end
 
@@ -284,7 +288,7 @@ module Fuel
         authorize(actor, progress)
         unless @ready.includes?(actor)
           @ready.add(actor)
-          @view_revisions.each_key { |member| @view_revisions[member] += 1 }
+          @view_revisions.each_key { |member| advance(member) }
           @started = true if @members.size == @capacity && @ready.size == @capacity
         end
       end
@@ -294,6 +298,44 @@ module Fuel
       @mutex.synchronize do
         if @public && !@ended && @members.size < @capacity && (@late_join || !@started)
           Fuel.json({id: @id, mode: @mode, capacity: @capacity, players: @members.size})
+        end
+      end
+    end
+
+    # A stream lives for exactly one admission. Multiple bindings can wait
+    # on the same edge. Closing the channel wakes all without queued snapshots.
+    @streams = {} of String => String
+    @changes = {} of String => Channel(Nil)
+
+    private def advance(actor)
+      @view_revisions[actor] += 1
+      @changes.delete(actor).try(&.close)
+    end
+
+    def retire_streams
+      @mutex.synchronize do
+        @streams.clear
+        @changes.each_value(&.close)
+        @changes.clear
+      end
+    end
+
+    def event_stream(actor : String, progress : JSON::Any) : String
+      @mutex.synchronize do
+        authorize(actor, progress, refresh_activity: false)
+        @streams[actor]? || raise Error.new("session_lost")
+      end
+    end
+
+    def event_read(grant : EventTokens::Grant, cursor : String?, admission : Bool) : JSON::Any | Channel(Nil)
+      @mutex.synchronize do
+        actor = grant.actor
+        Fuel.check(grant.room == @id && grant.epoch == @epoch && @streams[actor]? == grant.stream, "session_lost")
+        @activity[actor] = Time.instant if admission
+        if cursor == @view_revisions[actor].to_s
+          @changes[actor] ||= Channel(Nil).new
+        else
+          view(actor)
         end
       end
     end
@@ -355,7 +397,7 @@ module Fuel
 
     private def reset_input(actor)
       @latest_inputs.delete(actor)
-      @view_revisions[actor] += 1 if (@sequences.delete(actor) || -1_i64) >= 0
+      advance(actor) if (@sequences.delete(actor) || -1_i64) >= 0
     end
 
     def input(actor : String, generation : String, sequence : Int64, action : JSON::Any, progress : JSON::Any? = nil) : JSON::Any
@@ -379,7 +421,7 @@ module Fuel
       deferred = @rules.as?(RealtimeRules).try(&.latest_input?(actor, action.clone))
       if deferred
         @latest_inputs[actor] = action.clone
-        @view_revisions[actor] += 1
+        advance(actor)
       else
         events = SessionEvents.new(Time.utc.to_unix)
         publish_candidate(@rules.apply(@state.clone, actor, action, SessionPresence.new(@members, @connections), events), initiator: actor, facts: events.facts)
@@ -429,7 +471,7 @@ module Fuel
       @mutex.synchronize do
         if @pending.first?.try(&.id) == effect.id
           @effect_inflight = false
-          @view_revisions.each_key { |actor| @view_revisions[actor] += 1 } if @effect_error != error
+          @view_revisions.each_key { |actor| advance(actor) } if @effect_error != error
           @effect_error = error
           @effect_retry_at = Time.instant + delay
         end
@@ -454,10 +496,10 @@ module Fuel
           while log.size > @event_limit || log.to_json.bytesize > 16384
             log.shift
           end
-          @view_revisions[actor] += 1
+          advance(actor)
         end
         # Saving pressure is visible to everyone; receipts only to their recipients.
-        @view_revisions.each_key { |actor| @view_revisions[actor] += 1 } if backlog_before != @backlog
+        @view_revisions.each_key { |actor| advance(actor) } if backlog_before != @backlog
       end
     end
 
@@ -481,6 +523,34 @@ module Fuel
       @mutex.synchronize { @ended && @pending.empty? && !@effect_inflight && @results.keys.none? { |a| !@settled.includes?(a) } }
     end
 
+    @settling = false
+    @result_retry_at : Time::Instant?
+
+    def begin_results : Bool
+      @mutex.synchronize do
+        return false if @settling || @results.empty? || !@pending.empty? || @result_retry_at.try { |at| Time.instant < at }
+        @settling = @results.keys.any? { |actor| !@settled.includes?(actor) }
+      end
+    end
+
+    def settle_results(store : Store, analytics : Questmetry?)
+      batch = @mutex.synchronize { @results.reject { |actor, _| @settled.includes?(actor) } }
+      batch.each do |actor, result|
+        revision = @mutex.synchronize { @result_revisions[actor]? }
+        inserted = store.settle_result(actor, @id, result)
+        finish_result(actor, result, inserted, revision, store, analytics)
+      rescue error
+        if error.is_a?(Error) && error.code == "account_missing"
+          @mutex.synchronize { @settled.add(actor) if @results[actor]? == result }
+        else
+          @mutex.synchronize { @result_retry_at = Time.instant + 1.second }
+          STDERR.puts "Fuel room result postponed"
+        end
+      end
+    ensure
+      @mutex.synchronize { @settling = false }
+    end
+
     def persist_result(store : Store, credential : Credential, analytics : Questmetry? = nil)
       return if @mutex.synchronize { @results.empty? }
       actor = store.authenticate(credential)
@@ -493,6 +563,10 @@ module Fuel
       store.record_result(credential, @id, result.board, result.score, result.name, result.progress, result.outcome) do |_, _|
         newly_committed = true
       end
+      finish_result(actor, result, newly_committed, revision, store, analytics)
+    end
+
+    private def finish_result(actor, result, newly_committed, revision, store, analytics)
       @mutex.synchronize { @settled.add(actor) if @results[actor]? == result }
       if newly_committed && revision
         analytics.try(&.emit(actor, store.digest("analytics-result-id", {@id, actor}.to_json), "session_finished", @id, JSON.parse("{}"), revision: revision))
@@ -568,7 +642,7 @@ module Fuel
       if retained.size > @effect_limit
         unless @backlog
           @backlog = true
-          @view_revisions.each_key { |actor| @view_revisions[actor] += 1 }
+          @view_revisions.each_key { |actor| advance(actor) }
         end
         raise Error.new("saving_backlog")
       end
@@ -588,6 +662,7 @@ module Fuel
     end
 
     private def remember(actor : String)
+      @streams[actor] = Fuel.id
       @activity[actor] = Time.instant
       @view_revisions[actor] = @view_revisions.has_key?(actor) ? @view_revisions[actor] + 1 : @admission_floor
       @receipt_sequences[actor] = @admission_floor if @admission_floor > 0
@@ -606,7 +681,7 @@ module Fuel
       @members.each do |actor|
         next unless visible = views[actor]?
         next unless @view_revisions.has_key?(actor)
-        @view_revisions[actor] += 1 if force || actor == initiator || @visible[actor]? != visible
+        advance(actor) if force || actor == initiator || @visible[actor]? != visible
       end
       @visible = views
     end
@@ -890,6 +965,7 @@ module Fuel
 
     private def remove_room_unlocked(id : String, retain_events = true)
       if room = @rooms.delete(id)
+        room.retire_streams
         if retain_events
           room.drain_events(256).each do |fact|
             break if @retired_events.size >= 256

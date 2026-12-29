@@ -2,7 +2,7 @@
 
 Fuel is an MIT-licensed Crystal game backend framework. A game supplies pure account/combat rules and player-specific views; Fuel owns identity, persistence, sessions, joining, matching, transport, reliable effects and recovery.
 
-**Status: 0.4 development preview.** One backend process, tested Crystal 1.22.1 and PostgreSQL 17. Pin backend and SDK to reviewed compatible commits/releases; development APIs may change. No registry publication or production deployment is implied.
+**Status: 0.5 development preview.** One backend process, tested Crystal 1.22.1 and PostgreSQL 17. Pin backend and SDK to reviewed compatible commits/releases; development APIs may change. No registry publication or production deployment is implied.
 
 ## Deliberate limits
 
@@ -20,7 +20,7 @@ Fuel is an MIT-licensed Crystal game backend framework. A game supplies pure acc
 dependencies:
   fuel:
     github: Xanders/fuel
-    version: 0.4.3
+    version: 0.5.0
 ```
 
 Use an exact reviewed release tag or commit when updating a dependency.

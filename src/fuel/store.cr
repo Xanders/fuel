@@ -360,28 +360,42 @@ module Fuel
     end
 
     def record_result(credential : Credential, id : String, board : String, score : Int64, name : String, progress : JSON::Any, outcome : String? = nil, &effect : DB::Connection, String ->) : JSON::Any
+      with_actor(credential) do |c, account|
+        write_result(c, account, id, board, score, name, progress, outcome, &effect)
+      end
+    end
+
+    # Only the runtime supplies a frozen, server-authored room result.
+    def settle_result(account : String, id : String, result : GameResult) : Bool
+      inserted = false
+      transaction do |c|
+        write_result(c, account, id, result.board, result.score, result.name, result.progress, result.outcome) { |_, _| inserted = true }
+      end
+      inserted
+    end
+
+    private def write_result(c, account, id, board, score, name, progress, outcome, &)
       Fuel.key(id)
       Fuel.key(board)
       Fuel.check(score >= 0 && (1..80).includes?(name.size) && progress.to_json.bytesize <= 65536, "invalid_result")
       Fuel.check(outcome.nil? || ["win", "loss", "draw"].includes?(outcome), "invalid_result")
       fingerprint = Digest::SHA256.hexdigest({board, score, name, progress, outcome}.to_json)
-      with_actor(credential) do |c, account|
-        c.query_one("SELECT id FROM fuel_accounts WHERE ns=$1 AND id=$2 FOR UPDATE", @namespace, account, as: String)
-        if prior = c.query_one?("SELECT fingerprint,reply::text FROM fuel_results WHERE ns=$1 AND account=$2 AND id=$3", @namespace, account, id, as: {String, String})
-          Fuel.check(prior[0] == fingerprint, "conflict")
-          return JSON.parse(prior[1])
-        end
-        reply = Fuel.json({status: "committed", result_id: id})
-        c.exec("INSERT INTO fuel_results(ns,account,id,fingerprint,reply,board,name,outcome) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8)", @namespace, account, id, fingerprint, reply.to_json, board, name, outcome)
-        c.exec("UPDATE fuel_accounts SET progress=$3::jsonb,progress_initialized=true WHERE ns=$1 AND id=$2", @namespace, account, progress.to_json)
-        c.exec(<<-SQL, @namespace, board, account, score, name)
+      exists = c.query_one?("SELECT id FROM fuel_accounts WHERE ns=$1 AND id=$2 FOR UPDATE", @namespace, account, as: String)
+      raise Error.new("account_missing") unless exists
+      if prior = c.query_one?("SELECT fingerprint,reply::text FROM fuel_results WHERE ns=$1 AND account=$2 AND id=$3", @namespace, account, id, as: {String, String})
+        Fuel.check(prior[0] == fingerprint, "conflict")
+        return JSON.parse(prior[1])
+      end
+      reply = Fuel.json({status: "committed", result_id: id})
+      c.exec("INSERT INTO fuel_results(ns,account,id,fingerprint,reply,board,name,outcome) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8)", @namespace, account, id, fingerprint, reply.to_json, board, name, outcome)
+      c.exec("UPDATE fuel_accounts SET progress=$3::jsonb,progress_initialized=true WHERE ns=$1 AND id=$2", @namespace, account, progress.to_json)
+      c.exec(<<-SQL, @namespace, board, account, score, name)
           INSERT INTO fuel_scores(ns,board,account,score,name) VALUES($1,$2,$3,$4,$5)
           ON CONFLICT(ns,board,account) DO UPDATE SET score=excluded.score,name=excluded.name,achieved_at=now()
           WHERE excluded.score>fuel_scores.score
           SQL
-        yield c, account
-        reply
-      end
+      yield c, account
+      reply
     end
 
     def leaderboard(board : String, limit = 100) : Array(JSON::Any)

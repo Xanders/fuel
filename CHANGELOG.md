@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0 — room event access
+
+Pair Fuel and the Dart SDK at 0.5.0 for HTTP long polling. A separate authorized request issues five-minute read tokens. Each event request verifies its token locally and waits on changes to one player’s RAM view. Previously issued tokens can read that stream until expiry after revocation. The snapshot format and WebSocket authentication are unchanged.
+
 ## 0.4.3 — WebSocket snapshot delivery
 
 The session writer reuses the current private projection during frame encoding. Every send still checks credentials, progress and connection generation. A normal peer close received during a delayed account check can now be acknowledged by the single writer. No new protocol version, client upgrade or migration is required from 0.4.2.
