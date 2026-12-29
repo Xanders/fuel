@@ -247,6 +247,7 @@ module Fuel
         @receipts.reject! { |key, _| key[0] == actor }
       end
       @analytics_revisions.delete(actor)
+      @result_errors.delete(actor)
       @results.delete(actor)
       @result_revisions.delete(actor)
       @settled.delete(actor)
@@ -518,7 +519,7 @@ module Fuel
     end
 
     def quarantined? : Bool
-      @mutex.synchronize { !@effect_error.nil? }
+      @mutex.synchronize { !@effect_error.nil? || !@result_errors.empty? }
     end
 
     def finished? : Bool
@@ -530,17 +531,22 @@ module Fuel
     end
 
     @settling = false
+    @result_errors = {} of String => String
     @result_retry_at : Time::Instant?
+
+    private def result_ready?(actor)
+      !@settled.includes?(actor) && !@result_errors.has_key?(actor)
+    end
 
     def begin_results : Bool
       @mutex.synchronize do
         return false if @settling || @results.empty? || !@pending.empty? || @result_retry_at.try { |at| Time.instant < at }
-        @settling = @results.keys.any? { |actor| !@settled.includes?(actor) }
+        @settling = @results.any? { |actor, _| result_ready?(actor) }
       end
     end
 
     def settle_results(store : Store, analytics : Questmetry?)
-      batch = @mutex.synchronize { @results.reject { |actor, _| @settled.includes?(actor) } }
+      batch = @mutex.synchronize { @results.select { |actor, _| result_ready?(actor) } }
       batch.each do |actor, result|
         revision = @mutex.synchronize { @result_revisions[actor]? }
         inserted = store.settle_result(actor, @id, result)
@@ -548,6 +554,13 @@ module Fuel
       rescue error
         if error.is_a?(Error) && error.code == "account_missing"
           @mutex.synchronize { @settled.add(actor) if @results[actor]? == result }
+        elsif error.is_a?(Error) && error.code.in?("invalid_result", "invalid_key", "conflict")
+          @mutex.synchronize do
+            if @results[actor]? == result && result_ready?(actor)
+              @result_errors[actor] = error.code
+              advance(actor)
+            end
+          end
         else
           @mutex.synchronize { @result_retry_at = Time.instant + 1.second }
           STDERR.puts "Fuel room result postponed"
@@ -562,7 +575,7 @@ module Fuel
       actor = store.authenticate(credential)
       result, revision = @mutex.synchronize do
         authorize(actor, refresh_activity: false)
-        {@settled.includes?(actor) ? nil : @results[actor]?, @result_revisions[actor]?}
+        {result_ready?(actor) ? @results[actor]? : nil, @result_revisions[actor]?}
       end
       return unless result
       newly_committed = false
@@ -621,7 +634,7 @@ module Fuel
       cursor = @receipt_sequences[actor]? || 0_i64
       {session_id: @id, mode: @mode, code: @code, epoch: @epoch, revision: @view_revisions[actor].to_s, server_time: Time.utc.to_rfc3339,
        state: EncodedProjection.new(visible), ready: @ready.size == @members.size,
-       last_input: (@sequences[actor]? || -1_i64).to_s, saving_backlog: @backlog, effect_error: @effect_error,
+       last_input: (@sequences[actor]? || -1_i64).to_s, saving_backlog: @backlog, effect_error: @effect_error || @result_errors[actor]?,
        receipt_cursor: cursor.to_s, receipt_base: (log.first?.try(&.["sequence"].as_s) || (cursor + 1).to_s), receipts: log}
     end
 
