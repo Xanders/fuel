@@ -23,7 +23,7 @@ class InvalidResultRules < ResultRules
 
   def result(state : JSON::Any, actor : String) : Fuel::GameResult?
     return super unless actor == @invalid
-    Fuel::GameResult.new("counter", 3_i64, "Player", JSON::Any.new("x" * 65537))
+    Fuel::GameResult.new("counter", 3_i64, "Player", Fuel.json({nested: [{"label" => "bad\0value"}]}))
   end
 end
 
@@ -131,6 +131,24 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
           raise error
         end
       end
+    end
+
+    it "validates result text and nested keys while preserving literal escape sequences" do
+      store = Fuel::Store.new(url, "text_#{Fuel.id}", "d" * 32, "p" * 32)
+      store.migrate
+      proof = Fuel::Credential.new(Fuel.id, Random::Secure.hex(32))
+      actor = store.bootstrap(proof, Fuel.id)
+      [JSON::Any.new("x" * 65537), Fuel.json([{"bad\0key" => true}])].each do |progress|
+        expect_raises(Fuel::Error, "invalid_result") do
+          store.settle_result(actor, "test", Fuel::GameResult.new("counter", 3_i64, "Player", progress))
+        end
+      end
+      literal = Fuel.json({label: "\\u0000"})
+      expect_raises(Fuel::Error, "invalid_result") do
+        store.settle_result(actor, "test", Fuel::GameResult.new("counter", 3_i64, "bad\0name", literal))
+      end
+      store.settle_result(actor, "test", Fuel::GameResult.new("counter", 3_i64, "Player", literal)).should be_true
+      store.progress(proof).should eq(literal)
     end
 
     it "quarantines a permanent result error without retrying or blocking the other viewer" do

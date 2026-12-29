@@ -23,6 +23,19 @@ module Fuel
     JSON.parse(value.to_json)
   end
 
+  def self.nul_free?(value : JSON::Any) : Bool
+    case raw = value.raw
+    when String
+      !raw.includes?('\0')
+    when Hash
+      raw.all? { |key, child| !key.includes?('\0') && nul_free?(child) }
+    when Array
+      raw.all? { |child| nul_free?(child) }
+    else
+      true
+    end
+  end
+
   def self.id : String
     Random::Secure.hex(16)
   end

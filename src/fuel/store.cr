@@ -378,6 +378,7 @@ module Fuel
       Fuel.key(id)
       Fuel.key(board)
       Fuel.check(score >= 0 && (1..80).includes?(name.size) && progress.to_json.bytesize <= 65536, "invalid_result")
+      Fuel.check(!name.includes?('\0') && Fuel.nul_free?(progress), "invalid_result")
       Fuel.check(outcome.nil? || ["win", "loss", "draw"].includes?(outcome), "invalid_result")
       fingerprint = Digest::SHA256.hexdigest({board, score, name, progress, outcome}.to_json)
       exists = c.query_one?("SELECT id FROM fuel_accounts WHERE ns=$1 AND id=$2 FOR UPDATE", @namespace, account, as: String)
