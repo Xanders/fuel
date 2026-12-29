@@ -192,9 +192,9 @@ module Fuel
       end
     end
 
-    def execute(credential : Credential, id : String, action : String, payload : JSON::Any, rules : AccountRules, analytics : Questmetry? = nil) : JSON::Any
+    def execute(credential : Credential, id : String, action : String, payload : JSON::Any, rules : AccountRules, analytics : Questmetry? = nil, *, sessions : Sessions? = nil) : JSON::Any
       Fuel.check(!action.starts_with?("_fuel_") && rules.public_action?(action), "forbidden")
-      perform_operation(id, action, payload, rules, credential: credential, analytics: analytics)
+      perform_operation(id, action, payload, rules, credential: credential, analytics: analytics, sessions: sessions)
     end
 
     def apply_effect(effect : Effect, rules : AccountRules, analytics : Questmetry? = nil) : JSON::Any
@@ -236,7 +236,7 @@ module Fuel
 
     private def perform_operation(id : String, action : String, payload : JSON::Any, rules : AccountRules,
                                   credential : Credential? = nil, actor : String? = nil, occurred_at : Int64? = nil,
-                                  session : String? = nil, epoch : String? = nil, analytics : Questmetry? = nil, preferences = {} of String => Int64) : JSON::Any
+                                  session : String? = nil, epoch : String? = nil, analytics : Questmetry? = nil, sessions : Sessions? = nil, preferences = {} of String => Int64) : JSON::Any
       Fuel.key(id)
       Fuel.key(action)
       Fuel.check(payload.to_json.bytesize <= 65536, "too_large")
@@ -259,6 +259,11 @@ module Fuel
         if prior = c.query_one?("SELECT fingerprint,reply::text FROM fuel_operations WHERE ns=$1 AND account=$2 AND id=$3", @namespace, owner, id, as: {String, String})
           Fuel.check(prior[0] == fingerprint, "conflict")
           next JSON.parse(prior[1])
+        end
+        # A viewer may already have seen the final RAM state. Keep new writes
+        # behind the full progress replacement, but always replay exact receipts.
+        if sessions && sessions.rooms.any? { |room| room.unsettled_result?(participants) }
+          raise Error.new("pending_result")
         end
         now = occurred_at || Time.utc.to_unix
         states = {} of String => JSON::Any

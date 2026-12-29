@@ -182,7 +182,7 @@ module Fuel
     private def settle_results(room : Room)
       room.settle_results(@store, @analytics)
     ensure
-      @mutex.synchronize { @workers -= 1 }
+      worker_finished
     end
 
     private def settle(room : Room, effect : Effect)
@@ -201,10 +201,16 @@ module Fuel
         room.retry_effect(effect, delay: 1.second)
         STDERR.puts "Fuel room effect postponed"
       ensure
-        @mutex.synchronize { @workers -= 1 }
-        # Continue accepted FIFO work without one discovery interval per head.
-        pump_effects if @mutex.synchronize { @running }
+        worker_finished
       end
+    end
+
+    private def worker_finished
+      running = @mutex.synchronize do
+        @workers -= 1
+        @running
+      end
+      pump_effects if running
     end
 
     def run(host = "0.0.0.0", port = 8080)

@@ -1,9 +1,18 @@
-require "./spec_helper"
+require "./session_spec"
+require "./account_spec"
 
 class ResultRules < CounterRules
   def result(state : JSON::Any, actor : String) : Fuel::GameResult?
     if state["value"].as_i >= 3
       Fuel::GameResult.new("counter", 3_i64, "Player", JSON.parse(%({"completed":true})))
+    end
+  end
+end
+
+class WalletResultRules < ResultRules
+  def result(state : JSON::Any, actor : String) : Fuel::GameResult?
+    if state["value"].as_i >= 3
+      Fuel::GameResult.new("counter", 3_i64, "Player", Fuel.json({coins: 200}))
     end
   end
 end
@@ -37,11 +46,88 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       store.progress(credential)["completed"].as_bool.should be_true
     end
 
+    it "keeps a second viewer's post-final action behind settlement but replays an existing receipt" do
+      store = Fuel::Store.new(url, "order_#{Fuel.id}", "d" * 32, "p" * 32)
+      store.migrate
+      rules = WalletRules.new
+      sessions = Fuel::Sessions.new(WalletResultRules.new)
+      handler = Fuel::Handler.new(store, sessions, [] of String, account_rules: rules)
+      runtime = Fuel::Runtime.new(store, sessions, handler, rules)
+      server = HTTP::Server.new(handler)
+      address = server.bind_tcp("127.0.0.1", 0)
+      spawn { server.listen }
+      client = HTTP::Client.new(address.address, address.port)
+      begin
+        proofs = Array.new(3) { Fuel::Credential.new(Fuel.id, Random::Secure.hex(32)) }
+        a, b, c = proofs.map { |proof| store.bootstrap(proof, Fuel.id) }
+        room = sessions.create(a, "duel")
+        sessions.join(b, room.id)
+        bearer = event_headers(address, room, proofs[1])
+        transfer = ->(i : Int32, target : String, id : String) {
+          headers = HTTP::Headers{"Authorization" => "Fuel #{proofs[i].id}:#{proofs[i].secret}"}
+          client.post("/fuel/v1/actions", headers, {id: id, action: "transfer", payload: {recipient: target, amount: 1}}.to_json)
+        }
+        prior = transfer.call(1, c, "prior")
+        prior.status_code.should eq(200)
+        room.command(a, room.epoch, "finish", 1_i64, Fuel.json({amount: 3}))
+        final = client.get("/fuel/v1/sessions/#{room.id}/events", bearer)
+        JSON.parse(final.body)["data"]["state"]["value"].should eq(3)
+        JSON.parse(transfer.call(1, c, "prior").body).should eq(JSON.parse(prior.body))
+        transfer.call(1, c, "after").status_code.should eq(503)
+        transfer.call(2, b, "gift").status_code.should eq(503)
+        runtime.pump_effects.should eq(1)
+        deadline = Time.instant + 3.seconds
+        while room.pending_result? && Time.instant < deadline
+          sleep 5.milliseconds
+        end
+        saved = transfer.call(1, c, "after")
+        saved.status_code.should eq(200)
+        JSON.parse(transfer.call(1, c, "after").body).should eq(JSON.parse(saved.body))
+        store.progress(proofs[1])["coins"].should eq(199)
+      ensure
+        client.close
+        server.close
+      end
+    end
+
+    it "continues unattended results without waiting for the next discovery pass" do
+      store = Fuel::Store.new(url, "unattended_#{Fuel.id}", "d" * 32, "p" * 32)
+      store.migrate
+      sessions = Fuel::Sessions.new(ResultRules.new)
+      runtime = Fuel::Runtime.new(store, sessions, Fuel::Handler.new(store, sessions, [] of String), WalletRules.new, worker_limit: 1)
+      rooms = Array.new(20) do
+        actor = store.bootstrap(Fuel::Credential.new(Fuel.id, Random::Secure.hex(32)), Fuel.id)
+        room = sessions.create(actor, "solo", 1)
+        room.command(actor, room.epoch, "finish", 0_i64, Fuel.json({amount: 3}))
+        room
+      end
+      runtime.server.bind_tcp("127.0.0.1", 0)
+      completed = Channel(Exception?).new(1)
+      spawn do
+        runtime.listen
+        completed.send(nil)
+      rescue error
+        completed.send(error)
+      end
+      begin
+        deadline = Time.instant + 3.seconds
+        while rooms.any?(&.pending_result?) && Time.instant < deadline
+          sleep 5.milliseconds
+        end
+        rooms.count(&.pending_result?).should eq(0)
+      ensure
+        runtime.stop
+        if error = completed.receive
+          raise error
+        end
+      end
+    end
+
     it "settles both players after the last move without any reader" do
       store = Fuel::Store.new(url, "settle_#{Fuel.id}", "d" * 32, "p" * 32)
       store.migrate
       sessions = Fuel::Sessions.new(ResultRules.new)
-      runtime = Fuel::Runtime.new(store, sessions, Fuel::Handler.new(store, sessions, [] of String), ListenAccounts.new)
+      runtime = Fuel::Runtime.new(store, sessions, Fuel::Handler.new(store, sessions, [] of String), WalletRules.new)
       players = Array.new(2) { store.bootstrap(Fuel::Credential.new(Fuel.id, Random::Secure.hex(32)), "test") }
       room = sessions.create(players.first, "duel")
       sessions.join(players.last, room.id)

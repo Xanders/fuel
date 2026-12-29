@@ -507,6 +507,12 @@ module Fuel
       @mutex.synchronize { !@pending.empty? || @results.keys.any? { |actor| !@settled.includes?(actor) } }
     end
 
+    def unsettled_result?(participants : Array(String)) : Bool
+      @mutex.synchronize do
+        !@results.empty? && participants.any? { |actor| @results.has_key?(actor) && !@settled.includes?(actor) }
+      end
+    end
+
     def pending_for?(actor : String) : Bool
       @mutex.synchronize { @pending.any? { |effect| effect.actor == actor } || @results.has_key?(actor) && !@settled.includes?(actor) }
     end

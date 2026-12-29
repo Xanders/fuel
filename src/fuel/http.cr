@@ -197,6 +197,7 @@ module Fuel
                                      when "not_found"                                                                                         then 404
                                      when "too_large"                                                                                         then 413
                                      when "capacity", "rate_limited", "poll_active"                                                           then 429
+                                     when "pending_result"                                                                                    then context.request.path == "#{@prefix}/actions" ? 503 : 400
                                      when "maintenance", "saving_backlog"                                                                     then 503
                                      when "conflict", "revision_conflict", "session_lost", "session_ended", "stale_input", "stale_connection" then 409
                                      else                                                                                                          400
@@ -221,7 +222,7 @@ module Fuel
       if method == "GET" && path == "account"
         return @store.account(credential, @account_rules || raise Error.new("not_configured"))
       elsif method == "POST" && path == "actions"
-        return @store.execute(credential, data["id"].as_s, data["action"].as_s, data["payload"], (@account_rules || raise Error.new("not_configured")), @analytics)
+        return @store.execute(credential, data["id"].as_s, data["action"].as_s, data["payload"], (@account_rules || raise Error.new("not_configured")), @analytics, sessions: @sessions)
       elsif method == "GET" && path == "operations"
         return Fuel.json(@store.operations(credential, context.request.query_params["after"]?, context.request.query_params["limit"]?.try(&.to_i) || 100, context.request.query_params["terminal"]? == "true"))
       elsif method == "GET" && parts.size == 2 && parts[0] == "operations"
