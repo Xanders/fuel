@@ -18,12 +18,12 @@ class WalletResultRules < ResultRules
 end
 
 class InvalidResultRules < ResultRules
-  def initialize(@invalid : String)
+  def initialize(@invalid : String, @progress : JSON::Any)
   end
 
   def result(state : JSON::Any, actor : String) : Fuel::GameResult?
     return super unless actor == @invalid
-    Fuel::GameResult.new("counter", 3_i64, "Player", Fuel.json({nested: [{"label" => "bad\0value"}]}))
+    Fuel::GameResult.new("counter", 3_i64, "Player", @progress)
   end
 end
 
@@ -151,28 +151,30 @@ if url = ENV["FUEL_TEST_DATABASE_URL"]?
       store.progress(proof).should eq(literal)
     end
 
-    it "quarantines a permanent result error without retrying or blocking the other viewer" do
-      store = Fuel::Store.new(url, "quarantine_#{Fuel.id}", "d" * 32, "p" * 32)
-      store.migrate
-      credentials = Array.new(2) { Fuel::Credential.new(Fuel.id, Random::Secure.hex(32)) }
-      bad, good = credentials.map { |proof| store.bootstrap(proof, Fuel.id) }
-      sessions = Fuel::Sessions.new(InvalidResultRules.new(bad))
-      runtime = Fuel::Runtime.new(store, sessions, Fuel::Handler.new(store, sessions, [] of String), WalletRules.new)
-      room = sessions.create(bad, "duel")
-      sessions.join(good, room.id)
-      room.command(bad, room.epoch, "finish", 1_i64, Fuel.json({amount: 3}))
-      runtime.pump_effects.should eq(1)
-      deadline = Time.instant + 3.seconds
-      while runtime.health["inflight"].as_i > 0 && Time.instant < deadline
-        sleep 5.milliseconds
+    {"NUL" => Fuel.json({nested: [{"label" => "bad\0value"}]}), "NaN" => JSON::Any.new(Float64::NAN)}.each do |kind, progress|
+      it "quarantines #{kind} without retrying or blocking the other viewer" do
+        store = Fuel::Store.new(url, "quarantine_#{Fuel.id}", "d" * 32, "p" * 32)
+        store.migrate
+        credentials = Array.new(2) { Fuel::Credential.new(Fuel.id, Random::Secure.hex(32)) }
+        bad, good = credentials.map { |proof| store.bootstrap(proof, Fuel.id) }
+        sessions = Fuel::Sessions.new(InvalidResultRules.new(bad, progress))
+        runtime = Fuel::Runtime.new(store, sessions, Fuel::Handler.new(store, sessions, [] of String), WalletRules.new)
+        room = sessions.create(bad, "duel")
+        sessions.join(good, room.id)
+        room.command(bad, room.epoch, "finish", 1_i64, Fuel.json({amount: 3}))
+        runtime.pump_effects.should eq(1)
+        deadline = Time.instant + 3.seconds
+        while runtime.health["inflight"].as_i > 0 && Time.instant < deadline
+          sleep 5.milliseconds
+        end
+        store.progress(credentials.last)["completed"].should eq(true)
+        room.pending_work.should eq(1)
+        sleep 1100.milliseconds
+        runtime.pump_effects.should eq(0)
+        runtime.health["quarantined_rooms"].should eq(1)
+        room.snapshot(bad)["effect_error"].should eq("invalid_result")
+        room.snapshot(good)["effect_error"].raw.should be_nil
       end
-      store.progress(credentials.last)["completed"].should eq(true)
-      room.pending_work.should eq(1)
-      sleep 1100.milliseconds
-      runtime.pump_effects.should eq(0)
-      runtime.health["quarantined_rooms"].should eq(1)
-      room.snapshot(bad)["effect_error"].should eq("invalid_result")
-      room.snapshot(good)["effect_error"].raw.should be_nil
     end
 
     it "settles both players after the last move without any reader" do

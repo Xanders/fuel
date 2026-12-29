@@ -546,9 +546,12 @@ module Fuel
     end
 
     def settle_results(store : Store, analytics : Questmetry?)
-      batch = @mutex.synchronize { @results.select { |actor, _| result_ready?(actor) } }
-      batch.each do |actor, result|
-        revision = @mutex.synchronize { @result_revisions[actor]? }
+      batch = @mutex.synchronize do
+        @results.compact_map do |actor, result|
+          {actor, result, @result_revisions[actor]?, @streams[actor]?} if result_ready?(actor)
+        end
+      end
+      batch.each do |actor, result, revision, stream|
         inserted = store.settle_result(actor, @id, result)
         finish_result(actor, result, inserted, revision, store, analytics)
       rescue error
@@ -556,7 +559,8 @@ module Fuel
           @mutex.synchronize { @settled.add(actor) if @results[actor]? == result }
         elsif error.is_a?(Error) && error.code.in?("invalid_result", "invalid_key", "conflict")
           @mutex.synchronize do
-            if @results[actor]? == result && result_ready?(actor)
+            # One frozen result per admission. Invalid values such as NaN cannot be compared.
+            if @streams[actor]? == stream && @results.has_key?(actor) && result_ready?(actor)
               @result_errors[actor] = error.code
               advance(actor)
             end

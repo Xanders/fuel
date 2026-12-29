@@ -377,7 +377,12 @@ module Fuel
     private def write_result(c, account, id, board, score, name, progress, outcome, &)
       Fuel.key(id)
       Fuel.key(board)
-      Fuel.check(score >= 0 && (1..80).includes?(name.size) && progress.to_json.bytesize <= 65536, "invalid_result")
+      encoded = begin
+        progress.to_json
+      rescue JSON::Error
+        raise Error.new("invalid_result")
+      end
+      Fuel.check(score >= 0 && (1..80).includes?(name.size) && encoded.bytesize <= 65536, "invalid_result")
       Fuel.check(!name.includes?('\0') && Fuel.nul_free?(progress), "invalid_result")
       Fuel.check(outcome.nil? || ["win", "loss", "draw"].includes?(outcome), "invalid_result")
       fingerprint = Digest::SHA256.hexdigest({board, score, name, progress, outcome}.to_json)
@@ -389,7 +394,7 @@ module Fuel
       end
       reply = Fuel.json({status: "committed", result_id: id})
       c.exec("INSERT INTO fuel_results(ns,account,id,fingerprint,reply,board,name,outcome) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8)", @namespace, account, id, fingerprint, reply.to_json, board, name, outcome)
-      c.exec("UPDATE fuel_accounts SET progress=$3::jsonb,progress_initialized=true WHERE ns=$1 AND id=$2", @namespace, account, progress.to_json)
+      c.exec("UPDATE fuel_accounts SET progress=$3::jsonb,progress_initialized=true WHERE ns=$1 AND id=$2", @namespace, account, encoded)
       c.exec(<<-SQL, @namespace, board, account, score, name)
           INSERT INTO fuel_scores(ns,board,account,score,name) VALUES($1,$2,$3,$4,$5)
           ON CONFLICT(ns,board,account) DO UPDATE SET score=excluded.score,name=excluded.name,achieved_at=now()
